@@ -37,6 +37,13 @@ def main(argv=None) -> int:
     p_fc.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
     p_fc.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
 
+    p_pe = sub.add_parser("plan-effects", help="出稿プランの週ごとの効果（①その週のみ ②その週の合計 ③長期効果）")
+    p_pe.add_argument("--config", default="mmm_config.yaml")
+    p_pe.add_argument("--plan", required=True, help="出稿プランのテキストファイル（2 行: 日付 / GRP、または 日付=値）")
+    p_pe.add_argument("--channel", default="tv", help="チャネル名（既定 tv）")
+    p_pe.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
+    p_pe.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
+
     p_s = sub.add_parser("sample-data", help="動作確認用の合成データを生成")
     p_s.add_argument("--out", default="data/sample_mmm.csv")
     p_s.add_argument("--weeks", type=int, default=156)
@@ -68,6 +75,8 @@ def main(argv=None) -> int:
         return _simulate(cfg, args)
     if args.cmd == "forecast":
         return _forecast(cfg, args)
+    if args.cmd == "plan-effects":
+        return _plan_effects(cfg, args)
 
     from .pipeline import run
 
@@ -121,6 +130,40 @@ def _simulate(cfg, args) -> int:
                    "delta_contribution", "delta_lo", "delta_hi", "incremental_roi",
                    "prob_delta_positive"]].round(2).to_string(index=False))
     print(f"\n出力: {out}")
+    return 0
+
+
+def _plan_effects(cfg, args) -> int:
+    from pathlib import Path
+
+    from .analysis import set_interval
+    from .data import build_model_data, load_dataframe
+    from .model import BayesianMMM
+    from .plan_effects import parse_weekly_plan, plan_effects
+    from .scenario import load_posterior
+
+    set_interval(cfg.interval)
+    post_path = Path(args.posterior) if args.posterior else cfg.output_dir / "posterior.nc"
+    if not post_path.exists():
+        print(f"{post_path} がありません。先に `python -m mmm run` で推定してください")
+        return 1
+    md = build_model_data(load_dataframe(cfg), cfg)
+    posterior = load_posterior(post_path)
+    if posterior["beta"].shape[1] != len(md.channel_names):
+        print("保存済みの推定結果と現在の設定（チャネル数）が一致しません。再推定してください")
+        return 1
+    plan = parse_weekly_plan(Path(args.plan).read_text(encoding="utf-8"))
+    res = plan_effects(md, BayesianMMM(cfg, md), posterior, args.channel, plan)
+    out = cfg.output_dir / f"plan_effects_{args.channel}.csv"
+    res.to_csv(out, index=False, encoding="utf-8-sig")
+    t = res.iloc[-1]
+    print(f"{args.channel}: {len(plan)} 週、合計 {t.iloc[1]:,.0f} {res.attrs['unit']}")
+    print(f"  ① その週のみの合計 {t['① その週のみ']:,.1f} ／ ② その週の合計（持ち越し込み）の合計 "
+          f"{t['② その週の合計（持ち越し込み）']:,.1f} ／ ③ 長期効果の合計 {t['③ 長期効果（その週の出稿分）']:,.1f}")
+    w = res.attrs["weights_at_median"]
+    print("  アドストックの重み（α・θ の中央値で計算。w0 = 出稿週）: "
+          + ", ".join(f"w{j}={v:.3f}" for j, v in enumerate(w) if v >= 0.001 or j == 0))
+    print(f"出力: {out}")
     return 0
 
 

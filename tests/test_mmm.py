@@ -835,3 +835,57 @@ def test_saturation_table_grp(tmp_path):
     other = saturation_table_for_channel(t, "search")
     assert (other["単位"] == "円").all() and "週次出稿量（円）" in other.columns
     assert not tv.isna().all().any()  # 他の単位の空の列がない
+
+
+def test_parse_weekly_plan():
+    from mmm.plan_effects import parse_weekly_plan
+
+    txt = ("26/12/07\t26/12/14\t26/12/21\tTotal \n"
+           "267\t267\t214\t748")
+    p = parse_weekly_plan(txt)
+    assert list(p["date"].dt.strftime("%Y-%m-%d")) == ["2026-12-07", "2026-12-14", "2026-12-21"]
+    assert list(p["value"]) == [267, 267, 214]
+    p2 = parse_weekly_plan("2026-12-07=1,267, 2026-12-14=0")
+    assert list(p2["value"]) == [1267, 0]
+    with pytest.raises(ValueError, match="7 日おき"):
+        parse_weekly_plan("26/12/07=1, 26/12/21=2")
+
+
+def test_plan_effects(tmp_path):
+    """① ⊂ ②、③ = 単独出稿の長期効果、0 GRP の週は ①③ が 0、② は前の週の持ち越しで正。"""
+    from mmm.plan_effects import parse_weekly_plan, plan_effects
+    from mmm.transforms import hill_np
+
+    path = _write_cfg(tmp_path)
+    df = pd.read_csv(tmp_path / "d.csv")
+    df["tv_grp"] = df["tv_spend"] / 250.0
+    df.to_csv(tmp_path / "d.csv", index=False)
+    path.write_text(path.read_text().replace(
+        "{name: tv, column: tv_spend, adstock: delayed, roi_prior: {median: 1.5, sd: 0.5}}",
+        "{name: tv, column: tv_grp, spend_column: tv_spend, adstock: delayed}"))
+    cfg = load_config(path)
+    md = build_model_data(validate_dataframe(df, cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    fit = mmm.fit()
+    plan = parse_weekly_plan("2026-12-07=2, 2026-12-14=1.5, 2026-12-21=0, 2026-12-28=3")
+    r = plan_effects(md, mmm, fit.posterior, "tv", plan, n_draws=200)
+    wk, tot = r.iloc[:-1], r.iloc[-1]
+    assert tot["週の初日"] == "合計" and tot["出稿量（GRP）"] == pytest.approx(6.5)
+    np.testing.assert_allclose(wk["出稿金額（円・換算）"].astype(float), wk["出稿量（GRP）"].astype(float) * 250.0, rtol=1e-6)
+    c1, c2, c3 = "① その週のみ", "② その週の合計（持ち越し込み）", "③ 長期効果（その週の出稿分）"
+    assert (wk[c2] >= wk[c1] - 1e-9).all()  # 合計は その週の分 以上
+    assert wk.loc[2, c1] == 0 and wk.loc[2, c3] == 0 and wk.loc[2, c2] > 0  # 0 GRP の週は持ち越しだけ
+    assert wk.loc[0, c1] == pytest.approx(wk.loc[0, c2])  # 初週は持ち越しなし
+    for c in (c1, c2, c3):
+        assert (wk[f"{c}_下限"] <= wk[c] + 1e-9).all() and (wk[c] <= wk[f"{c}_上限"] + 1e-9).all()
+    # ③ は 1 本の事後サンプルで手計算と一致（重みの合計 1・ラグごとに飽和曲線）
+    from mmm.analysis import subsample
+    from mmm.model import adstock_weights_np
+    q = subsample(fit.posterior, 1, seed=3)
+    r1 = plan_effects(md, mmm, q, "tv", plan, n_draws=1)
+    w = adstock_weights_np(mmm.spec, q["alpha"], q["theta"])[0, :, 0][: int(mmm.spec.lags[0])]
+    u = 2 / md.spend_scale[0]
+    manual = sum(hill_np(np.array([[w_l * u]]), q["K"][:, :1], q["S"][:, :1])[0, 0] for w_l in w) \
+        * q["beta"][0, 0] * md.y_scale
+    assert r1.loc[0, c3] == pytest.approx(manual, rel=1e-9)
+    assert abs(w.sum() - 1) < 1e-9
