@@ -1030,8 +1030,8 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
         weekly_html = ('' if optimal_line is not None else
                        '<div class="warn">最適な出稿ライン（限界利益ROI = 1）は、採算が未入力のため表示していません。'
                        'Colab の③「採算（任意）」で「KPI 1 単位の金額」と「粗利率」を入力すると表示されます。</div>')
-        if cpa_levels is not None and len(cpa_levels):
-            weekly_html += (
+        if cpa_levels is not None and len(cpa_levels):  # Appendix（週次の飽和曲線の直後）
+            weekly_app_html += (
                 f'<h2>週次の飽和曲線と平均 CPA ライン（横軸＝その週の出稿額）</h2><p class="muted">'
                 f'上と同じ飽和曲線に、平均 CPA（その週の出稿額 ÷ その出稿で得た{K}、持ち越し込み）が各金額に達する'
                 '週次出稿額の線（茶色の点線、ラベル CPA ○k、k = 千円）を引いています。'
@@ -1081,7 +1081,7 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                     for v, m, s_, c in zip(zones["roi_back"], zones["max_weekly_spend"], zones["s_shape"], zc)],
                 "実績の最大週次出稿額": zmax,
             })
-            weekly_html += (
+            weekly_app_html += (  # 効率の 3 段階は Appendix、限界ROI最大・ROI最大・推奨範囲は本編
                 '<h2>週次の飽和曲線と効率の 3 段階（最大効果の 1/3・2/3）</h2><p class="muted">'
                 '出稿上限を考えるためのシンプルな版です（信頼区間は表示していません）。'
                 '曲線が最大効果（出稿を増やし続けたときの上限）の 1/3・2/3 に達する週次出稿額で区切り、背景を 3 段階に塗っています：'
@@ -1090,11 +1090,12 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                 '左の破線が 1/3、右の破線が 2/3 の位置です。'
                 '「効率が最も良い部分まで出稿するなら 1/3 の線まで」「ほどほどの効率の範囲で最大限出すなら 2/3 の線まで」と読めます。'
                 '<b>S 字の媒体</b>（タイトルに S-shape）は出稿の最初のうち効きにくいため、0〜1/3 の前半は効率が良くありません'
-                '（下の「限界ROI最大・ROI最大」のグラフも合わせて見てください）。'
+                '（本編の「効率が最も良い点（限界ROI最大・ROI最大・推奨範囲）」のグラフも合わせて見てください）。'
                 '線の位置はグラフに描いた曲線（推定の中央値）から計算しています。毎週同じ額を出稿し続ける前提の値です。</p>'
                 + fig_efficiency_zones(weekly_curve, weekly_points, channels, zones, mode="zones")
-                + f'<div class="scroll">{_table(zv)}</div>'
-                + '<h2>週次の飽和曲線と効率が最も良い点（限界ROI最大・ROI最大・推奨範囲）</h2><p class="muted">'
+                + f'<div class="scroll">{_table(zv)}</div>')
+            weekly_html += (
+                '<h2>週次の飽和曲線と効率が最も良い点（限界ROI最大・ROI最大・推奨範囲）</h2><p class="muted">'
                 '信頼区間は表示していません。S 字の媒体に 3 本の縦線を引いています。'
                 '<b>緑の一点鎖線（限界ROI最大＝変曲点）</b>：曲線の傾きが最も急な点で、追加の 1 円が最も効く出稿額。'
                 '<b>青の破線（ROI最大）</b>：貢献 ÷ 出稿額（平均 ROI）が最も高くなる出稿額で、原点から引いた直線が曲線に接する点'
