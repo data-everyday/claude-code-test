@@ -991,3 +991,37 @@ def test_series_effects_and_report(tmp_path):
     build_plan_report(tmp_path / "p.html", cfg=cfg, res=res)
     html_txt = (tmp_path / "p.html").read_text(encoding="utf-8")
     assert "出稿プランの週次効果" in html_txt and "推定に使った値" in html_txt
+
+
+def test_training_period_and_missing_kpi(tmp_path):
+    """KPI が空欄の末尾の週（今後の予定を書き足した行など）は学習から除く。途中の空欄はエラー。
+    data.start_date / end_date で学習期間を明示できる。KPI 以外の空欄は 0 として扱う。"""
+    path = _write_cfg(tmp_path)
+    df = pd.read_csv(tmp_path / "d.csv")
+    n = len(df)
+    fut = pd.DataFrame({"date": pd.date_range(pd.Timestamp(df["date"].iloc[-1]) + pd.Timedelta(days=7),
+                                              periods=5, freq="7D").strftime("%Y-%m-%d"),
+                        "tv_spend": [100.0] * 5})  # 予定の週（KPI・他の列は空欄）
+    pd.concat([df, fut], ignore_index=True).to_csv(tmp_path / "d.csv", index=False)
+    cfg = load_config(path)
+    v = validate_dataframe(pd.read_csv(tmp_path / "d.csv"), cfg)
+    assert len(v) == n and v["sales"].notna().all()  # 予定の 5 週は学習に入らない
+
+    d2 = pd.read_csv(tmp_path / "d.csv").iloc[:n].copy()
+    d2.loc[10, "sales"] = np.nan
+    with pytest.raises(ValueError, match="途中の週で空欄"):
+        validate_dataframe(d2, load_config(path))
+    # 学習期間を明示して、空欄の週を外す
+    cfg3 = load_config(_write_cfg(tmp_path, f"data: {{source: csv, csv_path: d.csv, date_column: date, "
+                                            f"target_column: sales, start_date: '{d2['date'].iloc[11]}'}}"))
+    d2.to_csv(tmp_path / "d.csv", index=False)
+    v3 = validate_dataframe(pd.read_csv(tmp_path / "d.csv"), cfg3)
+    assert len(v3) == n - 11 and str(v3["date"].iloc[0].date()) == d2["date"].iloc[11]
+    cfg4 = load_config(_write_cfg(tmp_path, "data: {source: csv, csv_path: d.csv, date_column: date, "
+                                            "target_column: sales, end_date: '2099-01-01', start_date: auto}"))
+    assert cfg4.start_date is None and cfg4.end_date == "2099-01-01"
+    # KPI 以外の空欄は 0
+    d5 = pd.read_csv(tmp_path / "d.csv").iloc[11:].copy()
+    d5.loc[d5.index[3], "search_spend"] = np.nan
+    v5 = validate_dataframe(d5, load_config(path))
+    assert v5["search_spend"].iloc[3] == 0

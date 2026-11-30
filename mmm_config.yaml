@@ -13,6 +13,10 @@ data:
     # query: "SELECT week AS date, sales, tv_spend, ... FROM ..."
     location: "asia-northeast1"
   date_column: date               # 週次・1 行/週
+  # 学習期間（省略可）。KPI（target_column）が空欄の週は先頭・末尾から自動で除く（途中の空欄はエラー）。
+  # 今後の出稿予定などの行をデータに書き足しても学習期間が変わらないよう、終了日を明示しておくと安全
+  # start_date: 2025-07-28
+  # end_date: 2026-10-26
   target_column: sales
   kpi_name: 売上                  # レポート表示用の KPI 名（例: 来場者数）。省略時は列名
   kpi_unit: 円                    # KPI の単位（例: 人）

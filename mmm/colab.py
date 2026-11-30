@@ -105,7 +105,7 @@ def build_config(*, csv_path: str, date_column: str, target_column: str, channel
                  output_dir: str = "mmm_output", interval: float = 0.95,
                  value_per_kpi: float = 0, gross_margin: float = 1.0,
                  cpa_lines: list[float] | None = None, cpa_lines_auto: bool = True, roi_per: float = 0,
-                 saturation_table_step: str = "",
+                 saturation_table_step: str = "", train_start: str = "", train_end: str = "",
                  cpa_lines_per_channel: str = "", saturation_default: str = "auto",
                  saturation_per_channel: str = "", minimize_spend: bool = True,
                  kpi_target_ratio: float = 1.0, **old_kwargs) -> dict:
@@ -150,7 +150,8 @@ def build_config(*, csv_path: str, date_column: str, target_column: str, channel
     return {
         "data": {"source": "csv", "csv_path": str(Path(csv_path).resolve()),
                  "date_column": date_column, "target_column": target_column,
-                 "kpi_name": kpi_name or target_column, "kpi_unit": kpi_unit},
+                 "kpi_name": kpi_name or target_column, "kpi_unit": kpi_unit,
+                 "start_date": (train_start or "").strip() or None, "end_date": (train_end or "").strip() or None},
         "channels": chs,
         "controls": ctls,
         "model": {
@@ -249,7 +250,7 @@ def build_forecast_plan(*, weeks: int, grp_channel: str = "", grp_column: str = 
 
 
 # Colab ノートブックの版（ノートブック側の版がこれより古いと ① で注意を出す）
-NOTEBOOK_VERSIONS = {"cx5": "2026-11-30d"}
+NOTEBOOK_VERSIONS = {"cx5": "2026-11-30e"}
 
 
 def check_notebook_version(kind: str, version: str) -> str | None:

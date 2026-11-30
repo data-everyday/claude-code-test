@@ -50,6 +50,7 @@ def validate_dataframe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     df = df[user_cols].copy()
     df[cfg.date_column] = pd.to_datetime(df[cfg.date_column])
     df = df.sort_values(cfg.date_column).reset_index(drop=True)
+    df = _select_training_period(df, cfg)
 
     # イベントフラグ列を生成（該当週なし・全週該当の列はコントロールから外す）
     if cfg.events:
@@ -64,8 +65,13 @@ def validate_dataframe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
 
     for col in required[1:]:
         df[col] = pd.to_numeric(df[col], errors="raise")
-    if df[required[1:]].isna().any().any():
-        raise ValueError("欠損値があります。事前に補完してください")
+    # KPI 以外の列の空欄は 0（出稿なし等）として扱う。どの列を何週埋めたかは警告で出す
+    others = required[2:]
+    na = df[others].isna().sum()
+    if na.any():
+        log.warning("空欄を 0 として扱いました: %s",
+                    ", ".join(f"{c}（{int(n)} 週）" for c, n in na.items() if n))
+        df[others] = df[others].fillna(0)
 
     for ch in cfg.channels:
         if (df[ch.column] < 0).any():
@@ -80,6 +86,38 @@ def validate_dataframe(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     if len(df) < 52:
         log.warning("データが %d 週しかありません。2 年分(104 週)以上を推奨します", len(df))
     return df
+
+
+def _select_training_period(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+    """学習期間を決める。
+    1) data.start_date / end_date で明示した範囲に絞る
+    2) KPI（目的変数）が空欄の週を、先頭・末尾から除く（今後の出稿予定などを書き足した行を学習に入れないため）
+    3) 途中に KPI の空欄が残ればエラー（0 で埋めると「KPI = 0 の週」として学習してしまうため）"""
+    d, t = cfg.date_column, cfg.target_column
+    n0 = len(df)
+    if cfg.start_date:
+        df = df[df[d] >= pd.Timestamp(cfg.start_date)]
+    if cfg.end_date:
+        df = df[df[d] <= pd.Timestamp(cfg.end_date)]
+    if len(df) < n0:
+        log.info("学習期間の指定により %d 週に絞りました（%s 〜 %s）", len(df),
+                 cfg.start_date or "最初", cfg.end_date or "最後")
+    y = pd.to_numeric(df[t], errors="coerce")
+    ok = np.flatnonzero(y.notna().to_numpy())
+    if not len(ok):
+        raise ValueError(f"目的変数「{t}」に値のある週がありません")
+    a, b = int(ok[0]), int(ok[-1])
+    if a > 0 or b < len(df) - 1:
+        cut = df.iloc[list(range(0, a)) + list(range(b + 1, len(df)))][d]
+        log.warning("目的変数「%s」が空欄の週（%d 週: %s）を学習から除きました",
+                    t, len(cut), ", ".join(cut.dt.strftime("%Y-%m-%d").tolist()[:6]) + (" …" if len(cut) > 6 else ""))
+    df = df.iloc[a:b + 1]
+    mid = df[t].isna() | pd.to_numeric(df[t], errors="coerce").isna()
+    if mid.any():
+        raise ValueError(f"目的変数「{t}」が途中の週で空欄です: "
+                         f"{df.loc[mid, d].dt.strftime('%Y-%m-%d').tolist()[:10]}。"
+                         "値を入れるか、data.start_date / end_date で学習期間から外してください")
+    return df.reset_index(drop=True)
 
 
 @dataclass
