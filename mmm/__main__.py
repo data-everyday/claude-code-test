@@ -41,7 +41,8 @@ def main(argv=None) -> int:
     p_pe.add_argument("--config", default="mmm_config.yaml")
     p_pe.add_argument("--plan", help="出稿プランのテキストファイル（横 2 行: 日付 / GRP、日付=値、"
                                      "または縦長の表: 1 行目に見出し・1 列目に週の初日）")
-    p_pe.add_argument("--value-col", help="縦長の表で使う列名（例: tv_cx5_grp。省略時は最後の列）")
+    p_pe.add_argument("--value-col", help="縦長の表で使う列名（例: tv_cx5_grp。省略時は最後の列）。"
+                                          "カンマ区切りで複数指定すると、列ごとに計算（例: CX-5,CX-30,CX-60）")
     p_pe.add_argument("--date-col", help="CSV / Excel の日付の列名（省略時は 1 列目）")
     p_pe.add_argument("--with-interval", action="store_true", help="下限・上限（区間）も出す")
     p_pe.add_argument("--history", action="store_true", help="入力データの実績の各週も同じ ①②③ で出す")
@@ -177,6 +178,9 @@ def _plan_effects(cfg, args) -> int:
     mmm = BayesianMMM(cfg, md)
     parts = {}
     kind = None
+    value_cols = [c.strip() for c in (args.value_col or "").split(",") if c.strip()]
+    if args.plan and len(value_cols) > 1:
+        return _plan_effects_multi(cfg, args, md, mmm, posterior, value_cols)
     if args.plan:
         if Path(args.plan).suffix.lower() in (".csv", ".xlsx", ".xls"):  # CSV / Excel のファイル
             plan, kind = load_plan_file(args.plan, args.value_col, args.date_col), "series"
@@ -228,6 +232,60 @@ def _plan_effects(cfg, args) -> int:
         rep_path = cfg.output_dir / f"plan_effects_{args.channel}.html"
         build_plan_report(rep_path, cfg=cfg, res=res)
         print(f"レポート: {rep_path}")
+    return 0
+
+
+def _plan_effects_multi(cfg, args, md, mmm, posterior, value_cols: list[str]) -> int:
+    """複数の GRP の列（例: 車種ごと）それぞれについて ①②③ を計算し、列ごとの CSV・レポートと、
+    全列をまとめた CSV（縦長）を出す。"""
+    import re as _re
+    from pathlib import Path
+
+    import pandas as pd
+
+    from .plan_effects import drop_intervals, load_plan_file, parse_weekly_table, series_effects
+    from .plan_report import build_plan_report
+
+    path = Path(args.plan)
+    out_dir = cfg.output_dir
+    rows, summary = [], []
+    for col in value_cols:
+        if path.suffix.lower() in (".csv", ".xlsx", ".xls"):
+            series = load_plan_file(path, col, args.date_col)
+        else:
+            series = parse_weekly_table(path.read_text(encoding="utf-8"), col)
+        if not (series["value"] > 0).any():
+            print(f"[{col}] 出稿のある週がないため飛ばしました")
+            continue
+        res = series_effects(md, mmm, posterior, args.channel, series, name=col)
+        if not args.with_interval:
+            res = drop_intervals(res)
+        safe = _re.sub(r"[^0-9A-Za-z_\-]+", "_", col)
+        res.to_csv(out_dir / f"plan_effects_{args.channel}_{safe}.csv", index=False, encoding="utf-8-sig")
+        build_plan_report(out_dir / f"plan_effects_{args.channel}_{safe}.html", cfg=cfg, res=res)
+        unit = res.attrs["unit"]
+        d = res.copy()
+        d.insert(0, "系列", col)
+        rows.append(d)
+        t = res.iloc[-1]
+        summary.append({"系列": col, "推定データとの突き合わせ": "あり" if res.attrs.get("compared") else "なし（別の系列）",
+                        "週数": int((res["週の初日"].astype(str).str.match(r"\d{4}-")).sum()),
+                        f"出稿量（{unit}）": t[f"出稿量（{unit}）"],
+                        "① その週のみ": t["① その週のみ"], "② その週の合計（持ち越し込み）": t["② その週の合計（持ち越し込み）"],
+                        "③ 長期効果（その週の出稿分）": t["③ 長期効果（その週の出稿分）"]})
+        print(f"[{col}] {summary[-1]['週数']} 週、{t[f'出稿量（{unit}）']:,.0f} {unit}: ① {t['① その週のみ']:,.1f} ／ "
+              f"② {t['② その週の合計（持ち越し込み）']:,.1f} ／ ③ {t['③ 長期効果（その週の出稿分）']:,.1f}"
+              + ("" if res.attrs.get("compared") else "（推定データとは別の系列として計算）"))
+        if res.attrs.get("diff_weeks"):
+            print(f"  ⚠ 推定に使ったデータと値が違う週: " + ", ".join(res.attrs["diff_weeks"]))
+    if not rows:
+        print("出稿のある列がありません")
+        return 1
+    pd.concat(rows, ignore_index=True).to_csv(out_dir / f"plan_effects_{args.channel}_all.csv", index=False,
+                                              encoding="utf-8-sig")
+    pd.DataFrame(summary).to_csv(out_dir / f"plan_effects_{args.channel}_summary.csv", index=False, encoding="utf-8-sig")
+    print(f"出力: {out_dir}/plan_effects_{args.channel}_<列名>.csv / .html、まとめ: plan_effects_{args.channel}_all.csv・"
+          f"plan_effects_{args.channel}_summary.csv")
     return 0
 
 

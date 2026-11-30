@@ -255,16 +255,37 @@ def parse_any_plan(text: str, value_col: str | None = None) -> tuple[pd.DataFram
     return parse_weekly_table(text, value_col), "series"
 
 
+def _matches_model_data(md: ModelData, i: int, series: pd.DataFrame) -> bool:
+    """系列が、モデルの推定に使ったデータ（そのチャネルの入力）と同じものか。推定期間内で出稿のある週の
+    8 割以上で値が一致すれば同じとみなす（別の車種などの系列を、推定データと突き合わせないため）。"""
+    model_in = pd.Series(md.spend[:, i], index=pd.to_datetime(md.dates).dt.normalize())
+    wk = series["date"].dt.normalize()
+    used = wk.map(model_in).to_numpy(dtype=float)
+    v = series["value"].to_numpy(dtype=float)
+    m = ~np.isnan(used) & ((used > 0) | (v > 0))
+    return bool(m.sum() >= 3 and (np.abs(used[m] - v[m]) < 1e-6).mean() >= 0.8)
+
+
 def series_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str, series: pd.DataFrame,
-                   n_draws: int = 1000) -> pd.DataFrame:
+                   n_draws: int = 1000, compare: bool | None = None, name: str = "") -> pd.DataFrame:
     """実績期間から予定期間まで切れ目なく続く系列（最初に出稿した週から）について ①②③ を計算する。
-    ② は系列の最初から持ち越しを積み上げる。区分（実績期間 / 予定）と、実績期間の週は
-    モデルの推定に使った値（モデルの入力）も付ける（系列の値と違う週は「差あり」）。"""
+    ② は系列の最初から持ち越しを積み上げる。
+
+    compare（None = 自動判定）: 系列がモデルの推定に使ったデータと同じもの（例: CX-5 の GRP）なら、
+    区分（実績期間 / 予定）・推定に使った値・差・区分ごとの小計を付ける。別の系列（例: 他の車種の GRP に
+    同じ効果を仮定して当てはめる場合）は突き合わせず、週ごとの値と合計だけにする。"""
     nz = np.flatnonzero(series["value"].to_numpy() > 0)
     s = series.iloc[int(nz[0]) if len(nz) else 0:].reset_index(drop=True)
-    res = plan_effects(md, mmm, posterior, channel, s, n_draws=n_draws, keep_draws=True)
-    draws = _DRAWS.pop(id(res), None)
     i = md.channel_names.index(channel)
+    if compare is None:
+        compare = _matches_model_data(md, i, s)
+    res = plan_effects(md, mmm, posterior, channel, s, n_draws=n_draws, keep_draws=compare)
+    if not compare:
+        res.insert(0, "区分", ["週"] * (len(res) - 1) + ["合計"])
+        res.attrs.update({"series_name": name, "compared": False,
+                          "last_data_date": pd.Timestamp(md.dates.max()).strftime("%Y-%m-%d")})
+        return res
+    draws = _DRAWS.pop(id(res), None)
     last = pd.Timestamp(md.dates.max())
     model_in = pd.Series(md.spend[:, i], index=pd.to_datetime(md.dates).dt.normalize())
     wk = s["date"].dt.normalize()
@@ -293,7 +314,7 @@ def series_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: st
     attrs = dict(res.attrs)
     res = pd.concat([res.iloc[:-1], pd.DataFrame(subs), res.iloc[-1:]], ignore_index=True)
     res.attrs.update(attrs)
-    res.attrs.update({"last_data_date": last.strftime("%Y-%m-%d"),
+    res.attrs.update({"series_name": name, "compared": True, "last_data_date": last.strftime("%Y-%m-%d"),
                       "diff_weeks": [d for d, f in zip(s["date"].dt.strftime("%Y-%m-%d"), diff) if f]})
     return res
 
@@ -303,6 +324,23 @@ def drop_intervals(df: pd.DataFrame) -> pd.DataFrame:
     out = df[[c for c in df.columns if not c.endswith(("_下限", "_上限"))]].copy()
     out.attrs.update(df.attrs)
     return out
+
+
+def _parse_dates(col: pd.Series) -> pd.Series:
+    """日付の列を読む。yy/mm/dd（例: 26/03/16 = 2026-03-16）は年が先として明示的に読む。"""
+    txt = col.astype(str).str.strip()
+    yy = txt.str.fullmatch(r"\d{2}[/\-.]\d{1,2}[/\-.]\d{1,2}")
+    out = pd.to_datetime(col.where(~yy), errors="coerce")
+    if yy.any():
+        parts = txt[yy].str.split(r"[/\-.]", regex=True)
+        out[yy] = pd.to_datetime({"year": parts.str[0].astype(int) + 2000, "month": parts.str[1].astype(int),
+                                  "day": parts.str[2].astype(int)}, errors="coerce")
+    return out
+
+
+def load_plan_columns(path, value_cols: list[str], date_col: str | None = None) -> dict[str, pd.DataFrame]:
+    """CSV / Excel から複数の GRP の列を読む → {列名: DataFrame[date, value]}。"""
+    return {c: load_plan_file(path, c, date_col) for c in value_cols}
 
 
 def load_plan_file(path, value_col: str | None = None, date_col: str | None = None) -> pd.DataFrame:
@@ -329,7 +367,7 @@ def load_plan_file(path, value_col: str | None = None, date_col: str | None = No
     for c, what in ((dc, "日付"), (vc, "GRP")):
         if c not in raw.columns:
             raise ValueError(f"{what}の列「{c}」がファイルにありません。列: {list(raw.columns)}")
-    dates = pd.to_datetime(raw[dc], errors="coerce")
+    dates = _parse_dates(raw[dc])
     keep = dates.notna()
     if not keep.any():
         raise ValueError(f"列「{dc}」に日付として読める値がありません")

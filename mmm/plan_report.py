@@ -59,6 +59,8 @@ def fig_plan(res: pd.DataFrame, unit: str) -> str:
 def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
     unit = res.attrs.get("unit", "")
     ch = res.attrs.get("channel", "")
+    sname = res.attrs.get("series_name", "")
+    title = f"{ch}：{sname}" if sname else ch
     K = html.escape(cfg.kpi_name)
     U = html.escape(cfg.kpi_unit)
     IL = interval_label()
@@ -109,7 +111,9 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
     page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>GRP Plan Effects</title><style>{CSS}</style></head><body><main>
-<h1>出稿プランの週次効果（{html.escape(ch)}）</h1>
+<h1>出稿プランの週次効果（{html.escape(title)}）</h1>
+{"" if res.attrs.get("compared", True) else '<div class="warn">この系列はモデルの推定に使ったデータとは別の系列です。'
+ + html.escape(ch) + ' のモデル（持ち越し・飽和）をそのまま当てはめて計算しています（効果は同じという仮定）。</div>'}
 <p class="muted">生成日時 {datetime.now():%Y-%m-%d %H:%M} ／ KPI {K} ／ 推定に使ったデータの最終週
 {html.escape(res.attrs.get("last_data_date", "—"))}（それより後は「予定」）</p>
 {head}

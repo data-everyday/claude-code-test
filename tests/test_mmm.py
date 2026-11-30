@@ -1074,3 +1074,34 @@ def test_plan_file_upload_and_no_interval(tmp_path):
     assert main(["plan-effects", "--config", str(path), "--plan", str(tmp_path / "plan.csv"), "--value-col", "tv",
                  "--with-interval"]) == 0
     assert any(c.endswith("_下限") for c in pd.read_csv(cfg.output_dir / "plan_effects_tv.csv").columns)
+
+
+def test_plan_effects_multi_columns(tmp_path):
+    """複数の GRP の列（車種ごと）を一度に計算。推定データと同じ列だけ突き合わせ、他の列は別系列として計算。"""
+    from mmm.__main__ import main
+    from mmm.pipeline import run
+    from mmm.plan_effects import _parse_dates
+
+    d = _parse_dates(pd.Series(["26/03/16", "2026-03-23", "26/3/30"]))
+    assert list(d.dt.strftime("%Y-%m-%d")) == ["2026-03-16", "2026-03-23", "2026-03-30"]
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    df = pd.read_csv(tmp_path / "d.csv")
+    fut = pd.date_range(pd.Timestamp(df["date"].iloc[-1]) + pd.Timedelta(days=7), periods=6, freq="7D")
+    weeks = pd.concat([pd.to_datetime(df["date"]), pd.Series(fut)], ignore_index=True)
+    plan = pd.DataFrame({"Week": weeks.dt.strftime("%y/%m/%d"),
+                         "A": list(df["tv_spend"]) + [300] * 6,           # 推定データと同じ系列 + 予定
+                         "B": [None] * (len(df) - 3) + [200, 0, 150] + [250, None, 0, 100, 100, 0]})  # 別の系列
+    plan.to_csv(tmp_path / "plan.csv", index=False)
+    assert main(["plan-effects", "--config", str(path), "--plan", str(tmp_path / "plan.csv"),
+                 "--value-col", "A, B", "--date-col", "Week"]) == 0
+    sm = pd.read_csv(cfg.output_dir / "plan_effects_tv_summary.csv").set_index("系列")
+    assert sm.loc["A", "推定データとの突き合わせ"] == "あり" and sm.loc["B", "推定データとの突き合わせ"].startswith("なし")
+    a = pd.read_csv(cfg.output_dir / "plan_effects_tv_A.csv")
+    b = pd.read_csv(cfg.output_dir / "plan_effects_tv_B.csv")
+    assert {"実績期間", "予定"} <= set(a["区分"]) and "推定に使った値（円）" in a.columns
+    assert "推定に使った値（円）" not in b.columns and set(b["区分"]) == {"週", "合計"}
+    allc = pd.read_csv(cfg.output_dir / "plan_effects_tv_all.csv")
+    assert set(allc["系列"]) == {"A", "B"}
+    assert (cfg.output_dir / "plan_effects_tv_B.html").exists()
