@@ -136,3 +136,86 @@ def plan_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str,
     w_med = adstock_weights_np(mmm.spec, med["alpha"], med["theta"])[0, :L, i]
     out.attrs.update({"channel": channel, "unit": unit, "max_lag": L, "weights_at_median": w_med.tolist()})
     return out
+
+
+def history_plan(md: ModelData, channel: str) -> pd.DataFrame:
+    """入力データの実績（モデルの入力の単位 = GRP のチャネルは GRP）を、出稿プランと同じ形 [date, value] で返す。
+    最初に出稿した週からデータの最終週まで（それより前の 0 の週は省く）。"""
+    i = md.channel_names.index(channel)
+    v = md.spend[:, i]
+    nz = np.flatnonzero(v > 0)
+    start = int(nz[0]) if len(nz) else 0
+    return pd.DataFrame({"date": pd.to_datetime(md.dates.iloc[start:]).reset_index(drop=True),
+                         "value": v[start:]})
+
+
+def history_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str,
+                    n_draws: int = 1000) -> pd.DataFrame:
+    """実績期間の各週について、出稿プランと同じ意味の ①②③（② は最初の出稿週から積み上げた持ち越し込み。
+    それより前の出稿は 0 = データ上も 0）。実績の広告費と、1 単位あたりの費用（週ごと）も付ける。"""
+    hist = history_plan(md, channel)
+    res = plan_effects(md, mmm, posterior, channel, hist, n_draws=n_draws)
+    i = md.channel_names.index(channel)
+    start = len(md.dates) - len(hist)
+    cost = md.cost[start:, i]
+    unit = md.units[i] or "円"
+    res.insert(3, "出稿金額（円・実績）", np.append(cost, cost.sum()))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        per = np.where(hist["value"].to_numpy() > 0, cost / hist["value"].to_numpy(), np.nan)
+    res.insert(4, f"1{unit}あたりの実績費用（円）", np.append(per, cost.sum() / max(hist["value"].sum(), 1e-12)))
+    return res
+
+
+def combine_history_and_plan(hist: pd.DataFrame | None, plan: pd.DataFrame | None) -> pd.DataFrame:
+    """実績と出稿プランの表を縦に並べる（「区分」列で区別。合計の行はそれぞれに付く）。"""
+    parts = []
+    for name, d in (("実績", hist), ("プラン", plan)):
+        if d is not None and len(d):
+            d = d.copy()
+            d.insert(0, "区分", name)
+            parts.append(d)
+    out = pd.concat(parts, ignore_index=True)
+    if hist is not None and plan is not None:
+        out.attrs.update(plan.attrs)
+    return out
+
+
+def reconcile_grp(raw: pd.DataFrame, raw_date: str, raw_col: str, inter: pd.DataFrame, inter_date: str,
+                  inter_col: str, spend_col: str | None = None, split_date: str | None = None) -> pd.DataFrame:
+    """ローデータの GRP 列と、モデルに入れた中間テーブルの GRP 列を週ごとに突き合わせ、気になる週を返す。
+
+    検出するもの:
+      - ローデータにあって中間テーブルにない週 / その逆（期間のずれ・漏れ）
+      - ローデータが空欄（欠損 → 0 で補完されている）
+      - 値の不一致（分割日より前で 0 にした分は「分割日より前のため 0」として区別）
+      - GRP と広告費の片方だけが 0 の週（spend_col 指定時）
+    """
+    r = raw[[raw_date, raw_col]].copy()
+    r["週"] = pd.to_datetime(r[raw_date]).dt.normalize()
+    i_ = inter[[inter_date, inter_col] + ([spend_col] if spend_col else [])].copy()
+    i_["週"] = pd.to_datetime(i_[inter_date]).dt.normalize()
+    m = r.merge(i_, on="週", how="outer", indicator=True, suffixes=("_raw", "_inter")).sort_values("週")
+    split = pd.Timestamp(split_date) if split_date else None
+    rows = []
+    for _, x in m.iterrows():
+        w = x["週"].strftime("%Y-%m-%d")
+        rv, iv = x.get(raw_col), x.get(inter_col)
+        if x["_merge"] == "left_only":
+            rows.append({"週": w, "種類": "中間テーブルにない週", "ローデータ": rv, "中間テーブル": np.nan})
+            continue
+        if x["_merge"] == "right_only":
+            rows.append({"週": w, "種類": "ローデータにない週（0 として扱われている可能性）",
+                         "ローデータ": np.nan, "中間テーブル": iv})
+            continue
+        if pd.isna(rv):
+            rows.append({"週": w, "種類": "ローデータが空欄（0 で補完）", "ローデータ": rv, "中間テーブル": iv})
+        elif abs(float(rv) - float(iv)) > 1e-6:
+            kind = ("分割日より前のため 0（ローデータには値あり）" if split is not None and x["週"] < split and iv == 0
+                    else "値の不一致")
+            rows.append({"週": w, "種類": kind, "ローデータ": rv, "中間テーブル": iv})
+        if spend_col is not None:
+            g, s = float(iv or 0), float(x.get(spend_col) or 0)
+            if (g > 0) != (s > 0):
+                rows.append({"週": w, "種類": "GRP と広告費の片方だけが 0", "ローデータ": rv, "中間テーブル": iv,
+                             "広告費": s})
+    return pd.DataFrame(rows, columns=["週", "種類", "ローデータ", "中間テーブル", "広告費"])

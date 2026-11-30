@@ -889,3 +889,47 @@ def test_plan_effects(tmp_path):
         * q["beta"][0, 0] * md.y_scale
     assert r1.loc[0, c3] == pytest.approx(manual, rel=1e-9)
     assert abs(w.sum() - 1) < 1e-9
+
+
+def test_history_effects_and_reconcile(tmp_path):
+    from mmm.plan_effects import (combine_history_and_plan, history_effects, parse_weekly_plan, plan_effects,
+                                  reconcile_grp)
+
+    path = _write_cfg(tmp_path)
+    df = pd.read_csv(tmp_path / "d.csv")
+    df["tv_grp"] = df["tv_spend"] / 250.0
+    df.to_csv(tmp_path / "d.csv", index=False)
+    path.write_text(path.read_text().replace(
+        "{name: tv, column: tv_spend, adstock: delayed, roi_prior: {median: 1.5, sd: 0.5}}",
+        "{name: tv, column: tv_grp, spend_column: tv_spend, adstock: delayed}"))
+    cfg = load_config(path)
+    md = build_model_data(validate_dataframe(df, cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    fit = mmm.fit()
+    h = history_effects(md, mmm, fit.posterior, "tv", n_draws=100)
+    first = int(np.flatnonzero(df["tv_grp"].to_numpy() > 0)[0])
+    assert len(h) - 1 == len(df) - first  # 最初の出稿週から最終週まで + 合計行
+    assert h.iloc[-1]["出稿量（GRP）"] == pytest.approx(df["tv_grp"].sum())
+    assert h.iloc[-1]["出稿金額（円・実績）"] == pytest.approx(df["tv_spend"].sum())
+    wk = h.iloc[:-1]
+    c2 = "② その週の合計（持ち越し込み）"
+    # 実績の ② は、モデルの各週の TV 貢献（事後中央値）とほぼ一致する（持ち越しを最初から積み上げているため）
+    contrib = np.median(fit.posterior["channel_contribution"][:, first:, 0], axis=0) * md.y_scale
+    np.testing.assert_allclose(wk[c2].to_numpy(dtype=float), contrib, rtol=0.25, atol=contrib.max() * 0.05)
+    p = plan_effects(md, mmm, fit.posterior, "tv", parse_weekly_plan("2026-12-07=2, 2026-12-14=1"), n_draws=50)
+    both = combine_history_and_plan(h, p)
+    assert list(both["区分"].unique()) == ["実績", "プラン"] and (both["週の初日"] == "合計").sum() == 2
+
+    raw = pd.DataFrame({"week_start": pd.date_range("2026-05-04", periods=5, freq="W-MON"),
+                        "tv_cx5_grp": [10.0, 182, np.nan, 391, 418]})
+    inter = pd.DataFrame({"week_start": pd.date_range("2026-05-04", periods=5, freq="W-MON").append(
+        pd.DatetimeIndex(["2026-06-08"])),
+        "TV CX-5 GRP": [0.0, 182, 0, 391, 400, 0], "TV CX-5": [0.0, 1e8, 5e7, 0, 1e8, 0]})
+    rc = reconcile_grp(raw, "week_start", "tv_cx5_grp", inter, "week_start", "TV CX-5 GRP",
+                       spend_col="TV CX-5", split_date="2026-05-11")
+    kinds = set(rc["種類"])
+    assert "分割日より前のため 0（ローデータには値あり）" in kinds
+    assert "ローデータが空欄（0 で補完）" in kinds
+    assert "値の不一致" in kinds
+    assert "GRP と広告費の片方だけが 0" in kinds
+    assert "ローデータにない週（0 として扱われている可能性）" in kinds
