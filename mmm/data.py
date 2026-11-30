@@ -192,3 +192,29 @@ def changepoint_design(T: int, cp: dict) -> tuple[np.ndarray, np.ndarray]:
     t = np.arange(T) / max(T - 1, 1)
     s = idx / max(T - 1, 1)
     return idx, np.maximum(0.0, t[:, None] - s[None, :])
+
+
+def data_fingerprint(md: ModelData) -> str:
+    """モデルに入れたデータ（日付・KPI・各チャネルの出稿量と金額・コントロール）の指紋。
+    推定後にデータを変えたのに再推定していない、という取り違えを見つけるために使う。"""
+    import hashlib
+
+    h = hashlib.sha256()
+    h.update("|".join(pd.to_datetime(md.dates).dt.strftime("%Y-%m-%d")).encode())
+    h.update("|".join(md.channel_names + md.control_names).encode())
+    for a in (md.y, md.spend, md.cost, md.controls * md.control_std + md.control_mean if md.controls.size else md.controls):
+        h.update(np.ascontiguousarray(np.round(np.asarray(a, dtype=float), 6)).tobytes())
+    return h.hexdigest()[:16]
+
+
+def check_fingerprint(md: ModelData, out_dir) -> str | None:
+    """推定時の指紋（out_dir/data_fingerprint.txt）と今のデータを比べ、違えば説明文を返す。"""
+    from pathlib import Path
+
+    f = Path(out_dir) / "data_fingerprint.txt"
+    if not f.exists():
+        return None  # 古い版で推定した結果（指紋なし）は確認しない
+    if f.read_text().strip() != data_fingerprint(md):
+        return ("推定したときからデータ（または列・チャネルの設定）が変わっています。"
+                "先に推定（Colab の ⑤ / python -m mmm run）をやり直してください")
+    return None

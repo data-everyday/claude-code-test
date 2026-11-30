@@ -118,6 +118,11 @@ def _simulate(cfg, args) -> int:
     set_interval(cfg.interval)
     md = build_model_data(load_dataframe(cfg), cfg)
     posterior = load_posterior(post_path)
+    from .data import check_fingerprint
+    _msg = check_fingerprint(md, post_path.parent)
+    if _msg:
+        print("❌ " + _msg)
+        return 1
     if posterior["mu"].shape[1] != len(md.y) or posterior["beta"].shape[1] != len(md.channel_names):
         print("保存済みの推定結果と現在のデータ/設定（週数・チャネル数）が一致しません。再推定してください")
         return 1
@@ -150,6 +155,11 @@ def _plan_effects(cfg, args) -> int:
         return 1
     md = build_model_data(load_dataframe(cfg), cfg)
     posterior = load_posterior(post_path)
+    from .data import check_fingerprint
+    _msg = check_fingerprint(md, post_path.parent)
+    if _msg:
+        print("❌ " + _msg)
+        return 1
     if posterior["beta"].shape[1] != len(md.channel_names):
         print("保存済みの推定結果と現在の設定（チャネル数）が一致しません。再推定してください")
         return 1
@@ -204,6 +214,11 @@ def _forecast(cfg, args) -> int:
         return 1
     md = build_model_data(load_dataframe(cfg), cfg)
     posterior = load_posterior(post_path)
+    from .data import check_fingerprint
+    _msg = check_fingerprint(md, post_path.parent)
+    if _msg:
+        print("❌ " + _msg)
+        return 1
     if posterior["mu"].shape[1] != len(md.y) or posterior["beta"].shape[1] != len(md.channel_names):
         print("保存済みの推定結果と現在のデータ/設定（週数・チャネル数）が一致しません。再推定してください")
         return 1

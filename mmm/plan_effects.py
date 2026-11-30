@@ -108,24 +108,22 @@ def plan_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str,
         e3 += f(w[:, lag:lag + 1] * x[None, :])
 
     unit = md.units[i] or "円"
-    cpu = float(md.cpu[i])
 
     def stats(e):
-        return np.median(e, axis=0), np.quantile(e, lo_q, axis=0), np.quantile(e, hi_q, axis=0)
+        r = np.median(e, axis=0), np.quantile(e, lo_q, axis=0), np.quantile(e, hi_q, axis=0)
+        return tuple(np.where(np.abs(v) < 1e-9, 0.0, v) for v in r)  # 2e-285 のような極小値は 0 に
 
     cols = {}
     for key, e in (("① その週のみ", e1), ("② その週の合計（持ち越し込み）", e2), ("③ 長期効果（その週の出稿分）", e3)):
         m, lo, hi = stats(e)
         cols[key] = (m, lo, hi, e.sum(axis=1))
     out = pd.DataFrame({"週の初日": plan["date"].dt.strftime("%Y-%m-%d"),
-                        f"出稿量（{unit}）": plan["value"].to_numpy(dtype=float),
-                        "出稿金額（円・換算）": plan["value"].to_numpy(dtype=float) * cpu})
+                        f"出稿量（{unit}）": plan["value"].to_numpy(dtype=float)})
     for key, (m, lo, hi, _) in cols.items():
         out[key] = m
         out[f"{key}_下限"] = lo
         out[f"{key}_上限"] = hi
-    total = {"週の初日": "合計", f"出稿量（{unit}）": out[f"出稿量（{unit}）"].sum(),
-             "出稿金額（円・換算）": out["出稿金額（円・換算）"].sum()}
+    total = {"週の初日": "合計", f"出稿量（{unit}）": out[f"出稿量（{unit}）"].sum()}
     for key, (_, _, _, tot) in cols.items():
         total[key] = float(np.median(tot))
         total[f"{key}_下限"] = float(np.quantile(tot, lo_q))
@@ -152,18 +150,8 @@ def history_plan(md: ModelData, channel: str) -> pd.DataFrame:
 def history_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str,
                     n_draws: int = 1000) -> pd.DataFrame:
     """実績期間の各週について、出稿プランと同じ意味の ①②③（② は最初の出稿週から積み上げた持ち越し込み。
-    それより前の出稿は 0 = データ上も 0）。実績の広告費と、1 単位あたりの費用（週ごと）も付ける。"""
-    hist = history_plan(md, channel)
-    res = plan_effects(md, mmm, posterior, channel, hist, n_draws=n_draws)
-    i = md.channel_names.index(channel)
-    start = len(md.dates) - len(hist)
-    cost = md.cost[start:, i]
-    unit = md.units[i] or "円"
-    res.insert(3, "出稿金額（円・実績）", np.append(cost, cost.sum()))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        per = np.where(hist["value"].to_numpy() > 0, cost / hist["value"].to_numpy(), np.nan)
-    res.insert(4, f"1{unit}あたりの実績費用（円）", np.append(per, cost.sum() / max(hist["value"].sum(), 1e-12)))
-    return res
+    それより前の出稿は 0 = データ上も 0）。"""
+    return plan_effects(md, mmm, posterior, channel, history_plan(md, channel), n_draws=n_draws)
 
 
 def combine_history_and_plan(hist: pd.DataFrame | None, plan: pd.DataFrame | None) -> pd.DataFrame:

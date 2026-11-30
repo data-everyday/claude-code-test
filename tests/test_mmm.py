@@ -871,7 +871,7 @@ def test_plan_effects(tmp_path):
     r = plan_effects(md, mmm, fit.posterior, "tv", plan, n_draws=200)
     wk, tot = r.iloc[:-1], r.iloc[-1]
     assert tot["週の初日"] == "合計" and tot["出稿量（GRP）"] == pytest.approx(6.5)
-    np.testing.assert_allclose(wk["出稿金額（円・換算）"].astype(float), wk["出稿量（GRP）"].astype(float) * 250.0, rtol=1e-6)
+    assert not any("円" in c for c in r.columns)  # GRP だけ（金額の列なし）
     c1, c2, c3 = "① その週のみ", "② その週の合計（持ち越し込み）", "③ 長期効果（その週の出稿分）"
     assert (wk[c2] >= wk[c1] - 1e-9).all()  # 合計は その週の分 以上
     assert wk.loc[2, c1] == 0 and wk.loc[2, c3] == 0 and wk.loc[2, c2] > 0  # 0 GRP の週は持ち越しだけ
@@ -910,7 +910,6 @@ def test_history_effects_and_reconcile(tmp_path):
     first = int(np.flatnonzero(df["tv_grp"].to_numpy() > 0)[0])
     assert len(h) - 1 == len(df) - first  # 最初の出稿週から最終週まで + 合計行
     assert h.iloc[-1]["出稿量（GRP）"] == pytest.approx(df["tv_grp"].sum())
-    assert h.iloc[-1]["出稿金額（円・実績）"] == pytest.approx(df["tv_spend"].sum())
     wk = h.iloc[:-1]
     c2 = "② その週の合計（持ち越し込み）"
     # 実績の ② は、モデルの各週の TV 貢献（事後中央値）とほぼ一致する（持ち越しを最初から積み上げているため）
@@ -933,3 +932,21 @@ def test_history_effects_and_reconcile(tmp_path):
     assert "値の不一致" in kinds
     assert "GRP と広告費の片方だけが 0" in kinds
     assert "ローデータにない週（0 として扱われている可能性）" in kinds
+
+
+def test_data_fingerprint_detects_changed_data(tmp_path):
+    """推定後にデータを変えたら、再推定なしのコマンド（plan-effects など）は止まる。"""
+    from mmm.__main__ import main
+    from mmm.pipeline import run
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    assert (cfg.output_dir / "data_fingerprint.txt").exists()
+    (tmp_path / "plan.txt").write_text("2026-12-07=100, 2026-12-14=50", encoding="utf-8")
+    args = ["plan-effects", "--config", str(path), "--plan", str(tmp_path / "plan.txt")]
+    assert main(args) == 0
+    df = pd.read_csv(tmp_path / "d.csv")
+    df.loc[len(df) - 1, "tv_spend"] += 123.0  # 最終週のデータを修正
+    df.to_csv(tmp_path / "d.csv", index=False)
+    assert main(args) == 1  # 再推定するまで止まる

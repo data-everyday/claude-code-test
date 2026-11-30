@@ -135,6 +135,8 @@ def run(cfg: Config) -> dict:
         opt_min["table"].to_csv(out / "budget_minimization.csv", index=False)
     if fit.diagnostics.get("summary") is not None:
         fit.diagnostics["summary"].to_csv(out / "posterior_summary.csv")
+    from .data import data_fingerprint
+    (out / "data_fingerprint.txt").write_text(data_fingerprint(md))
     try:
         fit.idata.to_netcdf(str(out / "posterior.nc"))
     except Exception as e:  # pragma: no cover
