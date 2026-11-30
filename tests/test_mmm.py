@@ -950,3 +950,44 @@ def test_data_fingerprint_detects_changed_data(tmp_path):
     df.loc[len(df) - 1, "tv_spend"] += 123.0  # 最終週のデータを修正
     df.to_csv(tmp_path / "d.csv", index=False)
     assert main(args) == 1  # 再推定するまで止まる
+
+
+def test_series_effects_and_report(tmp_path):
+    """縦長の表（実績期間〜予定）を 1 本の系列として計算し、レポートを出す。推定に使った値との差も検出。"""
+    from mmm.plan_effects import parse_any_plan, series_effects
+    from mmm.plan_report import build_plan_report
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    df = pd.read_csv(tmp_path / "d.csv")
+    df["tv_grp"] = df["tv_spend"] / 250.0
+    df.to_csv(tmp_path / "d.csv", index=False)
+    path.write_text(path.read_text().replace(
+        "{name: tv, column: tv_spend, adstock: delayed, roi_prior: {median: 1.5, sd: 0.5}}",
+        "{name: tv, column: tv_grp, spend_column: tv_spend, adstock: delayed}"))
+    cfg = load_config(path)
+    md = build_model_data(validate_dataframe(df, cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    fit = mmm.fit()
+    dates = pd.to_datetime(df["date"])
+    g = df["tv_grp"].tolist()
+    g[-1] = g[-1] + 5  # 最終週だけ値を変える（推定に使った値と違う）
+    rows = [f"{d:%Y-%m-%d} 00:00:00\t{d.year}\t\t{v!r}" for d, v in zip(dates, g)]
+    fut = pd.date_range(dates.iloc[-1] + pd.Timedelta(days=7), periods=4, freq="7D")
+    rows += [f"{d:%Y-%m-%d} 00:00:00\t\t\t{v}" for d, v in zip(fut, [3, 0, "1,5", ""])]
+    text = "week_start\tyear\tiso_week\ttv_grp\n" + "\n".join(rows)
+    with pytest.raises(ValueError, match="列「no_such」"):
+        parse_any_plan(text, "no_such")
+    series, kind = parse_any_plan(text, "tv_grp")
+    assert kind == "series" and series["value"].iloc[-1] == 0  # 空欄は 0
+    assert series["value"].iloc[-2] == 15  # 桁区切りのカンマ
+    res = series_effects(md, mmm, fit.posterior, "tv", series, n_draws=100)
+    assert set(res["区分"]) >= {"実績期間", "予定", "小計（実績期間）", "小計（予定）", "合計"}
+    assert res.attrs["diff_weeks"] == [f"{dates.iloc[-1]:%Y-%m-%d}"]
+    first = int(np.flatnonzero(np.array(g) > 0)[0])
+    assert (res["区分"] == "実績期間").sum() == len(df) - first and (res["区分"] == "予定").sum() == 4
+    sub = res.set_index("区分")
+    c2 = "② その週の合計（持ち越し込み）"
+    assert sub.loc["小計（予定）", c2] > 0  # 実績期間からの持ち越しが予定期間に続く
+    build_plan_report(tmp_path / "p.html", cfg=cfg, res=res)
+    html_txt = (tmp_path / "p.html").read_text(encoding="utf-8")
+    assert "出稿プランの週次効果" in html_txt and "推定に使った値" in html_txt

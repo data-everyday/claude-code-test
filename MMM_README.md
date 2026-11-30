@@ -273,6 +273,7 @@ economics:
 | `weekly_saturation_curve.csv` / `weekly_saturation_points.csv` | 週次の飽和曲線と実績各週の点（adstock 後の出稿額 → 週の貢献） |
 | `saturation_table.csv` / `saturation_table_<チャネル>.csv` | 出稿量→KPI 早見表。毎週 ○ GRP（○ 円）出稿したときの 1 週あたりの増分 KPI（中央値・区間）、金額、平均 CPA・ROI、限界 ROI。限界ROI最大・ROI最大・推奨範囲の上限の行を含む。刻みは `report.saturation_table_step: {tv: 10}`（省略時は自動）。Excel で開けるよう BOM 付き UTF-8 |
 | `plan_effects_<チャネル>.csv` | `python -m mmm plan-effects --plan plan.txt --channel tv` で出力（再推定なし）。週ごとの出稿プランに対し、① その週のみ（β·Hill(w₀·出稿)）、② その週の合計（プラン期間内の持ち越し込み、最終週で打ち切り）、③ 長期効果（Σ_l β·Hill(w_l·出稿)：その週の出稿を単独で行ったときの合計）を中央値と区間で。プランは 2 行（日付 / GRP）か `日付=値` |
+| `plan_effects_<チャネル>.html` | 出稿プランの週次効果レポート（週ごとの GRP、①②③ のグラフと表、実績期間・予定の小計、推定に使った値との差）。`--plan` に縦長の表（1 行目に見出し・1 列目に週の初日、`--value-col tv_cx5_grp`）を渡すと、実績期間から予定まで 1 本の系列として計算 |
 | `adstock_decay.csv` | ラグ別 adstock 重み |
 | `baseline_components.csv` | ベースラインの内訳（切片+トレンド・季節性・コントロール） |
 | `budget_optimization.csv` | ① 予算を変えずに KPI を最大化する配分 |

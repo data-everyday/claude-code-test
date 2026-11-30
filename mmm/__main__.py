@@ -39,7 +39,9 @@ def main(argv=None) -> int:
 
     p_pe = sub.add_parser("plan-effects", help="出稿プランの週ごとの効果（①その週のみ ②その週の合計 ③長期効果）")
     p_pe.add_argument("--config", default="mmm_config.yaml")
-    p_pe.add_argument("--plan", help="出稿プランのテキストファイル（2 行: 日付 / GRP、または 日付=値）")
+    p_pe.add_argument("--plan", help="出稿プランのテキストファイル（横 2 行: 日付 / GRP、日付=値、"
+                                     "または縦長の表: 1 行目に見出し・1 列目に週の初日）")
+    p_pe.add_argument("--value-col", help="縦長の表で使う列名（例: tv_cx5_grp。省略時は最後の列）")
     p_pe.add_argument("--history", action="store_true", help="入力データの実績の各週も同じ ①②③ で出す")
     p_pe.add_argument("--channel", default="tv", help="チャネル名（既定 tv）")
     p_pe.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
@@ -163,17 +165,38 @@ def _plan_effects(cfg, args) -> int:
     if posterior["beta"].shape[1] != len(md.channel_names):
         print("保存済みの推定結果と現在の設定（チャネル数）が一致しません。再推定してください")
         return 1
-    from .plan_effects import combine_history_and_plan, history_effects
+    from .plan_effects import combine_history_and_plan, history_effects, parse_any_plan, series_effects
+    from .plan_report import build_plan_report
 
     if not args.plan and not args.history:
         print("--plan か --history のどちらか（または両方）を指定してください")
         return 1
     mmm = BayesianMMM(cfg, md)
     parts = {}
+    kind = None
+    if args.plan:
+        plan, kind = parse_any_plan(Path(args.plan).read_text(encoding="utf-8"), args.value_col)
+    if kind == "series":
+        # 実績期間から予定まで続く系列: 1 本で計算し、レポートも出す
+        res = series_effects(md, mmm, posterior, args.channel, plan)
+        out = cfg.output_dir / f"plan_effects_{args.channel}.csv"
+        res.to_csv(out, index=False, encoding="utf-8-sig")
+        rep_path = cfg.output_dir / f"plan_effects_{args.channel}.html"
+        build_plan_report(rep_path, cfg=cfg, res=res)
+        unit = res.attrs["unit"]
+        for _, t in res[res["区分"].astype(str).str.startswith(("小計", "合計"))].iterrows():
+            print(f"[{t['区分']}] {t[f'出稿量（{unit}）']:,.0f} {unit}: ① {t['① その週のみ']:,.1f} ／ "
+                  f"② {t['② その週の合計（持ち越し込み）']:,.1f} ／ ③ {t['③ 長期効果（その週の出稿分）']:,.1f}")
+        if res.attrs.get("diff_weeks"):
+            print("⚠ 推定に使ったデータと値が違う週: " + ", ".join(res.attrs["diff_weeks"]))
+        w = res.attrs["weights_at_median"]
+        print("  アドストックの重み（α・θ の中央値で計算。w0 = 出稿週）: "
+              + ", ".join(f"w{j}={v:.3f}" for j, v in enumerate(w) if v >= 0.001 or j == 0))
+        print(f"出力: {out}\nレポート: {rep_path}")
+        return 0
     if args.history:
         parts["実績"] = history_effects(md, mmm, posterior, args.channel)
     if args.plan:
-        plan = parse_weekly_plan(Path(args.plan).read_text(encoding="utf-8"))
         parts["プラン"] = plan_effects(md, mmm, posterior, args.channel, plan)
     res = combine_history_and_plan(parts.get("実績"), parts.get("プラン"))
     res.attrs.update(next(iter(parts.values())).attrs)
@@ -189,6 +212,12 @@ def _plan_effects(cfg, args) -> int:
     print("  アドストックの重み（α・θ の中央値で計算。w0 = 出稿週）: "
           + ", ".join(f"w{j}={v:.3f}" for j, v in enumerate(w) if v >= 0.001 or j == 0))
     print(f"出力: {out}")
+    if len(parts) == 1 and "プラン" in parts:  # プランだけのときはレポートも出す
+        from .plan_report import build_plan_report
+
+        rep_path = cfg.output_dir / f"plan_effects_{args.channel}.html"
+        build_plan_report(rep_path, cfg=cfg, res=res)
+        print(f"レポート: {rep_path}")
     return 0
 
 

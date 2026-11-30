@@ -28,6 +28,9 @@ from .model import BayesianMMM, adstock_weights_np
 from .transforms import hill_np
 
 
+_DRAWS: dict = {}  # plan_effects の結果ごとの事後サンプル（小計の区間計算用。id(DataFrame) → {列名: (D, T)}）
+
+
 def parse_weekly_plan(text: str) -> pd.DataFrame:
     """出稿プランの文字列 → DataFrame[date, value]。次のどちらの形でも読める。
 
@@ -77,7 +80,7 @@ def parse_weekly_plan(text: str) -> pd.DataFrame:
 
 
 def plan_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str, plan: pd.DataFrame,
-                 n_draws: int = 1000) -> pd.DataFrame:
+                 n_draws: int = 1000, keep_draws: bool = False) -> pd.DataFrame:
     """出稿プラン（plan: date, value。value はモデルの入力の単位 = GRP のチャネルは GRP）に対する
     週ごとの ①②③（中央値と区間）。最後に合計の行を付ける（合計の区間は、サンプルごとの合計の分位点）。"""
     if channel not in md.channel_names:
@@ -133,6 +136,8 @@ def plan_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str,
     med = {"alpha": np.median(p["alpha"], axis=0, keepdims=True), "theta": np.median(p["theta"], axis=0, keepdims=True)}
     w_med = adstock_weights_np(mmm.spec, med["alpha"], med["theta"])[0, :L, i]
     out.attrs.update({"channel": channel, "unit": unit, "max_lag": L, "weights_at_median": w_med.tolist()})
+    if keep_draws:
+        _DRAWS[id(out)] = {"① その週のみ": e1, "② その週の合計（持ち越し込み）": e2, "③ 長期効果（その週の出稿分）": e3}
     return out
 
 
@@ -207,3 +212,87 @@ def reconcile_grp(raw: pd.DataFrame, raw_date: str, raw_col: str, inter: pd.Data
                 rows.append({"週": w, "種類": "GRP と広告費の片方だけが 0", "ローデータ": rv, "中間テーブル": iv,
                              "広告費": s})
     return pd.DataFrame(rows, columns=["週", "種類", "ローデータ", "中間テーブル", "広告費"])
+
+
+def _is_date(s: str) -> bool:
+    return bool(re.match(r"\s*\d{2,4}[/\-.]\d{1,2}[/\-.]\d{1,2}", s or ""))
+
+
+def parse_weekly_table(text: str, value_col: str | None = None) -> pd.DataFrame:
+    """縦長の表（1 行目に見出し、1 列目に週の初日）→ DataFrame[date, value]。
+    Excel からタブ区切りで貼り付けた表を想定。value_col の列（省略時は最後の列）を使い、空欄は 0。"""
+    import io
+
+    df = pd.read_csv(io.StringIO(text.strip("\n")), sep="\t", thousands=",", dtype=str)
+    df.columns = [str(c).strip() for c in df.columns]
+    col = value_col.strip() if value_col else df.columns[-1]
+    if col not in df.columns:
+        raise ValueError(f"列「{col}」が表にありません。列: {list(df.columns)}")
+    dates = pd.to_datetime(df.iloc[:, 0].str.strip().str.slice(0, 10).str.replace("/", "-"), errors="coerce")
+    if dates.isna().any():
+        bad = df.iloc[:, 0][dates.isna()].tolist()[:3]
+        raise ValueError(f"1 列目に日付として読めない行があります: {bad}")
+    vals = pd.to_numeric(df[col].fillna("").str.replace(",", "").str.strip().replace({"": "0", "-": "0"}),
+                         errors="coerce")
+    if vals.isna().any():
+        raise ValueError(f"列「{col}」に数値として読めない値があります")
+    out = pd.DataFrame({"date": dates, "value": vals.astype(float)}).sort_values("date").reset_index(drop=True)
+    gaps = out["date"].diff().dropna().dt.days
+    if len(gaps) and not (gaps == 7).all():
+        raise ValueError("週の初日が 7 日おきになっていません（抜けている週は 0 を入れてください）")
+    return out
+
+
+def parse_any_plan(text: str, value_col: str | None = None) -> tuple[pd.DataFrame, str]:
+    """横 2 行のプラン（1 行目が日付）か、縦長の表（1 行目が見出し）かを判定して読む。
+    戻り値: (DataFrame[date, value], "plan" | "series")"""
+    lines = [ln for ln in (text or "").strip("\n").splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("出稿プランが空です")
+    first = re.split(r"\t|\s{2,}", lines[0].strip())[0]
+    if "=" in text or _is_date(first):
+        return parse_weekly_plan(text), "plan"
+    return parse_weekly_table(text, value_col), "series"
+
+
+def series_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str, series: pd.DataFrame,
+                   n_draws: int = 1000) -> pd.DataFrame:
+    """実績期間から予定期間まで切れ目なく続く系列（最初に出稿した週から）について ①②③ を計算する。
+    ② は系列の最初から持ち越しを積み上げる。区分（実績期間 / 予定）と、実績期間の週は
+    モデルの推定に使った値（モデルの入力）も付ける（系列の値と違う週は「差あり」）。"""
+    nz = np.flatnonzero(series["value"].to_numpy() > 0)
+    s = series.iloc[int(nz[0]) if len(nz) else 0:].reset_index(drop=True)
+    res = plan_effects(md, mmm, posterior, channel, s, n_draws=n_draws, keep_draws=True)
+    draws = _DRAWS.pop(id(res), None)
+    i = md.channel_names.index(channel)
+    last = pd.Timestamp(md.dates.max())
+    model_in = pd.Series(md.spend[:, i], index=pd.to_datetime(md.dates).dt.normalize())
+    wk = s["date"].dt.normalize()
+    kind = np.where(wk <= last, "実績期間", "予定")
+    used = wk.map(model_in).to_numpy(dtype=float)
+    unit = res.attrs["unit"]
+    diff = np.where(np.isnan(used), "", np.where(np.abs(used - s["value"].to_numpy()) > 1e-6, "差あり", ""))
+    res.insert(0, "区分", list(kind) + ["合計"])
+    res.insert(3, f"推定に使った値（{unit}）", list(used) + [np.nansum(used)])
+    res.insert(4, "差", list(diff) + [""])
+    # 区分ごとの小計（区間はサンプルごとの小計の分位点）
+    lo_q, hi_q = interval_bounds()
+    subs = []
+    for name in ("実績期間", "予定"):
+        mask = kind == name
+        if not mask.any() or draws is None:
+            continue
+        row = {"区分": f"小計（{name}）", "週の初日": "", f"出稿量（{unit}）": float(s["value"][mask].sum()),
+               f"推定に使った値（{unit}）": float(np.nansum(used[mask])) if name == "実績期間" else np.nan, "差": ""}
+        for key, e in draws.items():
+            tot = e[:, mask].sum(axis=1)
+            row[key] = float(np.median(tot))
+            row[f"{key}_下限"] = float(np.quantile(tot, lo_q))
+            row[f"{key}_上限"] = float(np.quantile(tot, hi_q))
+        subs.append(row)
+    attrs = dict(res.attrs)
+    res = pd.concat([res.iloc[:-1], pd.DataFrame(subs), res.iloc[-1:]], ignore_index=True)
+    res.attrs.update(attrs)
+    res.attrs.update({"last_data_date": last.strftime("%Y-%m-%d"),
+                      "diff_weeks": [d for d, f in zip(s["date"].dt.strftime("%Y-%m-%d"), diff) if f]})
+    return res
