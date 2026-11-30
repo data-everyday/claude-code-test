@@ -658,6 +658,13 @@ section.appendix{background:#eef0f3;border-top:4px solid #8a93a3;margin:56px -16
 section.appendix .kpi,section.appendix table.tbl th{background:#e2e5ea}
 section.appendix img{background:#fff;border-radius:6px}
 .app-title{font-size:1.4rem;margin:24px 0 4px}
+details.app>summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:10px;padding:14px 0 6px}
+details.app>summary::-webkit-details-marker{display:none}
+details.app>summary .app-title{margin:0}
+details.app>summary .tog{font-size:.85rem;color:#1b2a4a;background:#fff;border:1px solid #c5cbd6;border-radius:6px;padding:3px 10px}
+details.app>summary .tog::before{content:"▶ 開く"}
+details.app[open]>summary .tog::before{content:"▼ 閉じる"}
+@media print{details.app>summary .tog{display:none}}
 """
 
 
@@ -1175,7 +1182,7 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
 KPI（目的変数）{K}（列名 {html.escape(cfg.target_column)}）／ チャネル {len(channels)}<br>
 区間はベイズ信用区間（{IL}）：「真の値がこの範囲にある確率が {IL}」という意味です。
 広告貢献シェアの「事前の想定」は ROI 事前分布から計算した値で、推定結果がこれに近く区間も広い場合はデータより事前で決まっている可能性があります。</p>
-<nav class="toc">詳細（事前分布・収束診断・ベースライン・イベント・飽和曲線の詳細・パラメータなど）は <a href="#appendix">Appendix</a> にあります。</nav>
+<nav class="toc">詳細（事前分布・収束診断・ベースライン・イベント・飽和曲線の詳細・パラメータなど）は <a href="#appendix" onclick="document.getElementById('appendix-details').open=true">Appendix</a> にあります（ページ下部、クリックで開閉）。</nav>
 {hero_html}
 <div class="kpis">
 <div class="kpi"><span>{K}の合計（全 {weeks} 週）</span><b>{jp_num(total_kpi, U)}</b><span>{total_kpi:,.0f}{U}。データの「{html.escape(cfg.target_column)}」列の合計（広告による増分＋広告以外の両方を含む）</span></div>
@@ -1211,7 +1218,8 @@ KPI（目的変数）{K}（列名 {html.escape(cfg.target_column)}）／ チャ�
 {scen_html}
 
 <section class="appendix" id="appendix">
-<h1 class="app-title">Appendix</h1>
+<details class="app" id="appendix-details">
+<summary><h1 class="app-title">Appendix</h1><span class="tog"></span></summary>
 <p class="muted">モデルの詳細・診断・補足のグラフと表です。</p>
 {settings_app_html}
 
@@ -1251,6 +1259,7 @@ KPI（目的変数）{K}（列名 {html.escape(cfg.target_column)}）／ チャ�
 <h2>adstock（持越効果）とヒル関数のパラメータ</h2>
 {fig_adstock(decay)}
 {params_html}
+</details>
 </section>
 </main></body></html>"""
     with open(path, "w", encoding="utf-8") as f:
