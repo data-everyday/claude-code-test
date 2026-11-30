@@ -21,6 +21,7 @@ class ChannelConfig:
     adstock: str = "geometric"
     saturation: str = "auto"
     max_lag: int | None = None
+    peak_max: float | None = None  # delayed のピーク位置 θ の上限（週）。None = model.delayed_peak_max（既定: 最大ラグ − 1）
     # 任意: ROI 事前分布（指定時は LogNormal(log(mean), sd) を ROI に置く）
     roi_prior_mean: float | None = None  # LogNormal の中央値（設定キーは median）
     roi_prior_sd: float | None = None  # 対数スケールの標準偏差
@@ -308,6 +309,8 @@ def load_config(path: str | Path, overrides: dict[str, Any] | None = None) -> Co
             adstock=ch.get("adstock", "geometric"),
             saturation=str(ch.get("saturation", sat_default)).lower(),
             max_lag=ch.get("max_lag"),
+            peak_max=(float(ch["peak_max"]) if ch.get("peak_max") else
+                      (float(_get(raw, "model.delayed_peak_max")) if _get(raw, "model.delayed_peak_max") else None)),
             # LogNormal の中心は「中央値」。旧キー mean も受け付ける
             roi_prior_mean=_get(ch, "roi_prior.median", _get(ch, "roi_prior.mean")),
             spend_column=(str(ch["spend_column"]).strip() or None) if ch.get("spend_column") else None,

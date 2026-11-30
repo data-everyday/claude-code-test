@@ -880,7 +880,10 @@ def model_settings(cfg, md: ModelData, mmm: BayesianMMM) -> dict[str, pd.DataFra
         {"パラメータ": "adstock 減衰率 α", "事前分布": f"Beta({PRIORS['alpha'][0]:g}, {PRIORS['alpha'][1]:g})",
          "説明": "0〜1。大きいほど効果が長く続く（平均 0.25 = やや短めを想定）"},
         {"パラメータ": "adstock ピーク θ（delayed のみ）",
-         "事前分布": f"θ / (最大ラグ − 1) ~ Beta({PRIORS['theta_raw'][0]:g}, {PRIORS['theta_raw'][1]:g})",
+         "事前分布": f"θ / ピーク上限 ~ Beta({PRIORS['theta_raw'][0]:g}, {PRIORS['theta_raw'][1]:g})"
+                     + "（ピーク上限 = " + "、".join(
+                         f"{c.name}: {r:g} 週" for c, r, d in zip(cfg.channels, mmm.spec.peak_range, mmm.spec.is_delayed) if d)
+                     + "。既定は 最大ラグ − 1、model.delayed_peak_max / channels[].peak_max で変更）",
          "説明": "効果がピークになる週（出稿週 = 0）"},
         {"パラメータ": "ヒル関数 半飽和点 K", "事前分布": f"Beta({PRIORS['K'][0]:g}, {PRIORS['K'][1]:g})",
          "説明": "チャネルの最大出稿額を 1 としたときの、効果が上限の半分になる出稿量"},

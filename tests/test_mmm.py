@@ -1025,3 +1025,19 @@ def test_training_period_and_missing_kpi(tmp_path):
     d5.loc[d5.index[3], "search_spend"] = np.nan
     v5 = validate_dataframe(d5, load_config(path))
     assert v5["search_spend"].iloc[3] == 0
+
+
+def test_delayed_peak_max(tmp_path):
+    """delayed のピーク位置 θ の上限: 既定は 最大ラグ − 1、model.delayed_peak_max / channels[].peak_max で変更。"""
+    from mmm.model import ChannelSpec
+
+    cfg = load_config(_write_cfg(tmp_path))
+    spec = ChannelSpec.from_config(cfg)
+    assert spec.peak_range[0] == 5  # adstock_max_lag 6 → 5
+    cfg2 = load_config(_write_cfg(tmp_path, "model: {adstock_max_lag: 6, delayed_peak_max: 2}"))
+    assert ChannelSpec.from_config(cfg2).peak_range[0] == 2
+    df = pd.read_csv(tmp_path / "d.csv")
+    md = build_model_data(validate_dataframe(df, cfg2), cfg2)
+    mmm = BayesianMMM(cfg2, md)
+    fit = mmm.fit()
+    assert fit.posterior["theta"][:, 0].max() <= 2 + 1e-9  # 上限を超えない

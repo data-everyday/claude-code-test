@@ -106,6 +106,7 @@ def build_config(*, csv_path: str, date_column: str, target_column: str, channel
                  value_per_kpi: float = 0, gross_margin: float = 1.0,
                  cpa_lines: list[float] | None = None, cpa_lines_auto: bool = True, roi_per: float = 0,
                  saturation_table_step: str = "", train_start: str = "", train_end: str = "",
+                 delayed_peak_max: float = 0,
                  cpa_lines_per_channel: str = "", saturation_default: str = "auto",
                  saturation_per_channel: str = "", minimize_spend: bool = True,
                  kpi_target_ratio: float = 1.0, **old_kwargs) -> dict:
@@ -156,6 +157,7 @@ def build_config(*, csv_path: str, date_column: str, target_column: str, channel
         "controls": ctls,
         "model": {
             "adstock_max_lag": int(max_lag),
+            "delayed_peak_max": float(delayed_peak_max) if delayed_peak_max else None,
             "trend": ({True: "linear", False: "none"}[trend] if isinstance(trend, bool) else trend),
             "changepoint": {"interval_weeks": int(changepoint_interval),
                             "prior_scale": float(changepoint_scale)},
@@ -250,7 +252,7 @@ def build_forecast_plan(*, weeks: int, grp_channel: str = "", grp_column: str = 
 
 
 # Colab ノートブックの版（ノートブック側の版がこれより古いと ① で注意を出す）
-NOTEBOOK_VERSIONS = {"cx5": "2026-11-30e"}
+NOTEBOOK_VERSIONS = {"cx5": "2026-11-30f"}
 
 
 def check_notebook_version(kind: str, version: str) -> str | None:

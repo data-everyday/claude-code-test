@@ -65,14 +65,17 @@ class ChannelSpec:
     lags: np.ndarray  # (C,) 各チャネルの最大ラグ
     max_lag: int
     mask: np.ndarray  # (L, C) ラグ有効マスク
+    peak_range: np.ndarray | None = None  # (C,) delayed のピーク位置 θ の上限（週）= min(peak_max, 最大ラグ − 1)
 
     @classmethod
     def from_config(cls, cfg: Config) -> "ChannelSpec":
         lags = np.array([c.max_lag or cfg.max_lag for c in cfg.channels], dtype=int)
         L = int(lags.max())
         mask = (np.arange(L)[:, None] < lags[None, :]).astype(float)
+        peak = np.array([min(float(c.peak_max), lg - 1.0) if c.peak_max else lg - 1.0
+                         for c, lg in zip(cfg.channels, lags)])
         return cls([c.name for c in cfg.channels], [c.adstock for c in cfg.channels],
-                   lags, L, mask)
+                   lags, L, mask, peak)
 
     @property
     def is_delayed(self) -> np.ndarray:
@@ -206,7 +209,8 @@ class BayesianMMM:
             if len(d_idx):
                 theta_raw = pm.Beta("theta_raw", alpha=PRIORS["theta_raw"][0], beta=PRIORS["theta_raw"][1],
                                       shape=len(d_idx))
-                theta = pt.set_subtensor(theta[d_idx], theta_raw * (spec.lags[d_idx] - 1))
+                rng_ = spec.peak_range if spec.peak_range is not None else spec.lags - 1.0
+                theta = pt.set_subtensor(theta[d_idx], theta_raw * rng_[d_idx])
             theta = pm.Deterministic("theta", theta, dims="channel")
             w_geo = geometric_weights_pt(alpha, spec.max_lag)
             w_dly = delayed_weights_pt(alpha, theta, spec.max_lag)
