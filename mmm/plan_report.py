@@ -37,8 +37,9 @@ def fig_plan(res: pd.DataFrame, unit: str) -> str:
         ax1.legend(handles=[Patch(color=ACTUAL_COLOR, label="actual period"), Patch(color=PLAN_COLOR, label="planned")],
                    fontsize=8, frameon=False, loc="upper right")
     ax2.bar(x, d[C3], width=5, color="#b8c4d9", label="(3) long-run effect of the week's GRP")
-    ax2.fill_between(x, d[f"{C2}_下限"], d[f"{C2}_上限"], color=ACTUAL_COLOR, alpha=0.12, lw=0,
-                     label=f"(2) {interval_label()} interval")
+    if f"{C2}_下限" in d:
+        ax2.fill_between(x, d[f"{C2}_下限"], d[f"{C2}_上限"], color=ACTUAL_COLOR, alpha=0.12, lw=0,
+                         label=f"(2) {interval_label()} interval")
     ax2.plot(x, d[C2], color=ACTUAL_COLOR, lw=1.8, label="(2) weekly total incl. carryover")
     ax2.plot(x, d[C1], color="#15803d", lw=1.2, ls=":", marker=".", label="(1) own week only")
     if is_plan.any() and (~is_plan).any():
@@ -67,9 +68,12 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
     tot = res[res["区分"].astype(str).isin(["合計"]) | res["週の初日"].astype(str).eq("合計")].iloc[-1]
     subs = res[res["区分"].astype(str).str.startswith("小計")] if "区分" in res else res.iloc[0:0]
 
+    has_iv = f"{C1}_下限" in res.columns
+
     def kpi_box(label, key):
-        return (f'<div class="kpi"><span>{label}</span><b>{tot[key]:,.0f}{U}</b>'
-                f'<span>{IL}区間 {tot[f"{key}_下限"]:,.0f}〜{tot[f"{key}_上限"]:,.0f}</span></div>')
+        iv = (f'<span>{IL}区間 {tot[f"{key}_下限"]:,.0f}〜{tot[f"{key}_上限"]:,.0f}</span>' if has_iv else "")
+        return f'<div class="kpi"><span>{label}</span><b>{tot[key]:,.0f}{U}</b>{iv}</div>'
+
 
     weeks = len(_weekly_rows(res))
     head = (f'<div class="kpis">'
@@ -83,10 +87,11 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
         sv = pd.DataFrame({"区分": subs["区分"].str.replace("小計（", "").str.rstrip("）"),
                            f"出稿量（{unit}）": subs[f"出稿量（{unit}）"]})
         for key in (C1, C2, C3):
-            sv[key] = [f"{m:,.0f}（{lo:,.0f}〜{hi:,.0f}）" for m, lo, hi in
-                       zip(subs[key], subs[f"{key}_下限"], subs[f"{key}_上限"])]
-        sub_html = ('<h2>実績期間・予定の小計</h2><p class="muted">括弧内は ' + IL + ' 区間（週の値の合計ではなく、'
-                    '推定のサンプルごとに合計した値の区間）。</p>'
+            sv[key] = ([f"{m:,.0f}（{lo:,.0f}〜{hi:,.0f}）" for m, lo, hi in
+                        zip(subs[key], subs[f"{key}_下限"], subs[f"{key}_上限"])] if has_iv
+                       else [f"{m:,.0f}" for m in subs[key]])
+        sub_html = ('<h2>実績期間・予定の小計</h2>'
+                    + (f'<p class="muted">括弧内は {IL} 区間（推定のサンプルごとに合計した値の区間）。</p>' if has_iv else "")
                     + f'<div class="scroll">{_table(sv, {f"出稿量（{unit}）": "{:,.0f}"})}</div>')
 
     diff_html = ""
@@ -110,7 +115,7 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
 {head}
 {diff_html}
 <h2>週ごとの効果</h2>
-<p class="muted">数値はすべて「増分{K}（{U or "単位"}）」で、推定の中央値（区間は {IL}）。
+<p class="muted">数値はすべて「増分{K}（{U or "単位"}）」で、推定の中央値{f"（区間は {IL}）" if has_iv else ""}。
 <b>① その週のみ</b>：その週の出稿が、出稿した週だけに生む増分（持ち越しなし・他の週の出稿の影響なし）。
 <b>② その週の合計</b>：系列の最初の出稿週から持ち越しを積み上げた、その週の増分（系列の最終週で打ち切り）。
 <b>③ 長期効果</b>：その週の出稿だけを単独で行ったときに、出稿週以降に生む増分の合計（翌週以降の行には足さない）。

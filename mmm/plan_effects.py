@@ -296,3 +296,51 @@ def series_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: st
     res.attrs.update({"last_data_date": last.strftime("%Y-%m-%d"),
                       "diff_weeks": [d for d, f in zip(s["date"].dt.strftime("%Y-%m-%d"), diff) if f]})
     return res
+
+
+def drop_intervals(df: pd.DataFrame) -> pd.DataFrame:
+    """下限・上限の列を除いた表（attrs は引き継ぐ）。"""
+    out = df[[c for c in df.columns if not c.endswith(("_下限", "_上限"))]].copy()
+    out.attrs.update(df.attrs)
+    return out
+
+
+def load_plan_file(path, value_col: str | None = None, date_col: str | None = None) -> pd.DataFrame:
+    """CSV / Excel の出稿プラン（縦長: 週の初日の列と GRP の列）→ DataFrame[date, value]。
+    date_col 省略時は 1 列目、value_col 省略時は最後の列。空欄は 0。週の初日は 7 日おき（抜けはエラー）。"""
+    from pathlib import Path
+
+    p = Path(path)
+    if p.suffix.lower() in (".xlsx", ".xls"):
+        raw = pd.read_excel(p)
+    else:
+        raw = None
+        for enc in ("utf-8-sig", "cp932"):
+            try:
+                raw = pd.read_csv(p, encoding=enc, thousands=",")
+                break
+            except UnicodeDecodeError:
+                continue
+        if raw is None:
+            raise ValueError("CSV の文字コードを読めません（UTF-8 か Shift_JIS で保存してください）")
+    raw.columns = [str(c).strip() for c in raw.columns]
+    dc = (date_col or "").strip() or raw.columns[0]
+    vc = (value_col or "").strip() or raw.columns[-1]
+    for c, what in ((dc, "日付"), (vc, "GRP")):
+        if c not in raw.columns:
+            raise ValueError(f"{what}の列「{c}」がファイルにありません。列: {list(raw.columns)}")
+    dates = pd.to_datetime(raw[dc], errors="coerce")
+    keep = dates.notna()
+    if not keep.any():
+        raise ValueError(f"列「{dc}」に日付として読める値がありません")
+    col = raw.loc[keep, vc]
+    blank = col.isna() | col.astype(str).str.strip().isin(["", "-", "nan", "None", "<NA>"])
+    vals = pd.to_numeric(col.where(~blank, 0).astype(str).str.replace(",", "").str.strip(), errors="coerce")
+    if vals.isna().any():
+        raise ValueError(f"列「{vc}」に数値として読めない値があります")
+    out = pd.DataFrame({"date": dates[keep].dt.normalize(), "value": vals.astype(float)})
+    out = out.sort_values("date").reset_index(drop=True)
+    gaps = out["date"].diff().dropna().dt.days
+    if len(gaps) and not (gaps == 7).all():
+        raise ValueError("週の初日が 7 日おきになっていません（抜けている週は 0 を入れてください）")
+    return out

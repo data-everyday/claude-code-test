@@ -1041,3 +1041,36 @@ def test_delayed_peak_max(tmp_path):
     mmm = BayesianMMM(cfg2, md)
     fit = mmm.fit()
     assert fit.posterior["theta"][:, 0].max() <= 2 + 1e-9  # 上限を超えない
+
+
+def test_plan_file_upload_and_no_interval(tmp_path):
+    """CSV / Excel の出稿プランを読み、既定では下限・上限の列なしで ①②③ を出す（CLI）。"""
+    from mmm.__main__ import main
+    from mmm.pipeline import run
+    from mmm.plan_effects import load_plan_file
+
+    plan = pd.DataFrame({"週": ["2026/12/07", "2026/12/14", "2026/12/21"], "メモ": ["a", "", "c"],
+                         "tv_cx5_grp": ["1,267", "", "214"]})
+    plan.to_csv(tmp_path / "p_utf8.csv", index=False, encoding="utf-8-sig")
+    plan.to_csv(tmp_path / "p_sjis.csv", index=False, encoding="cp932")
+    plan.to_excel(tmp_path / "p.xlsx", index=False)
+    for f in ("p_utf8.csv", "p_sjis.csv", "p.xlsx"):
+        p = load_plan_file(tmp_path / f, "tv_cx5_grp")
+        assert list(p["value"]) == [1267, 0, 214] and str(p["date"].iloc[0].date()) == "2026-12-07"
+    with pytest.raises(ValueError, match="GRPの列"):
+        load_plan_file(tmp_path / "p_utf8.csv", "no_such")
+    with pytest.raises(ValueError, match="7 日おき"):
+        pd.DataFrame({"d": ["2026-12-07", "2026-12-21"], "v": [1, 2]}).to_csv(tmp_path / "gap.csv", index=False)
+        load_plan_file(tmp_path / "gap.csv")
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    pd.DataFrame({"week_start": ["2026-12-07", "2026-12-14"], "tv": [500, 0]}).to_csv(tmp_path / "plan.csv", index=False)
+    assert main(["plan-effects", "--config", str(path), "--plan", str(tmp_path / "plan.csv"), "--value-col", "tv"]) == 0
+    out = pd.read_csv(cfg.output_dir / "plan_effects_tv.csv")
+    assert not any(c.endswith(("_下限", "_上限")) for c in out.columns)
+    assert (cfg.output_dir / "plan_effects_tv.html").exists()
+    assert main(["plan-effects", "--config", str(path), "--plan", str(tmp_path / "plan.csv"), "--value-col", "tv",
+                 "--with-interval"]) == 0
+    assert any(c.endswith("_下限") for c in pd.read_csv(cfg.output_dir / "plan_effects_tv.csv").columns)

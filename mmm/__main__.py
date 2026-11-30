@@ -42,6 +42,8 @@ def main(argv=None) -> int:
     p_pe.add_argument("--plan", help="出稿プランのテキストファイル（横 2 行: 日付 / GRP、日付=値、"
                                      "または縦長の表: 1 行目に見出し・1 列目に週の初日）")
     p_pe.add_argument("--value-col", help="縦長の表で使う列名（例: tv_cx5_grp。省略時は最後の列）")
+    p_pe.add_argument("--date-col", help="CSV / Excel の日付の列名（省略時は 1 列目）")
+    p_pe.add_argument("--with-interval", action="store_true", help="下限・上限（区間）も出す")
     p_pe.add_argument("--history", action="store_true", help="入力データの実績の各週も同じ ①②③ で出す")
     p_pe.add_argument("--channel", default="tv", help="チャネル名（既定 tv）")
     p_pe.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
@@ -165,7 +167,8 @@ def _plan_effects(cfg, args) -> int:
     if posterior["beta"].shape[1] != len(md.channel_names):
         print("保存済みの推定結果と現在の設定（チャネル数）が一致しません。再推定してください")
         return 1
-    from .plan_effects import combine_history_and_plan, history_effects, parse_any_plan, series_effects
+    from .plan_effects import (combine_history_and_plan, drop_intervals, history_effects, load_plan_file,
+                               parse_any_plan, series_effects)
     from .plan_report import build_plan_report
 
     if not args.plan and not args.history:
@@ -175,10 +178,15 @@ def _plan_effects(cfg, args) -> int:
     parts = {}
     kind = None
     if args.plan:
-        plan, kind = parse_any_plan(Path(args.plan).read_text(encoding="utf-8"), args.value_col)
+        if Path(args.plan).suffix.lower() in (".csv", ".xlsx", ".xls"):  # CSV / Excel のファイル
+            plan, kind = load_plan_file(args.plan, args.value_col, args.date_col), "series"
+        else:
+            plan, kind = parse_any_plan(Path(args.plan).read_text(encoding="utf-8"), args.value_col)
     if kind == "series":
         # 実績期間から予定まで続く系列: 1 本で計算し、レポートも出す
         res = series_effects(md, mmm, posterior, args.channel, plan)
+        if not args.with_interval:
+            res = drop_intervals(res)
         out = cfg.output_dir / f"plan_effects_{args.channel}.csv"
         res.to_csv(out, index=False, encoding="utf-8-sig")
         rep_path = cfg.output_dir / f"plan_effects_{args.channel}.html"
@@ -200,6 +208,8 @@ def _plan_effects(cfg, args) -> int:
         parts["プラン"] = plan_effects(md, mmm, posterior, args.channel, plan)
     res = combine_history_and_plan(parts.get("実績"), parts.get("プラン"))
     res.attrs.update(next(iter(parts.values())).attrs)
+    if not args.with_interval:
+        res = drop_intervals(res)
     out = cfg.output_dir / f"plan_effects_{args.channel}.csv"
     res.to_csv(out, index=False, encoding="utf-8-sig")
     unit = res.attrs["unit"]
