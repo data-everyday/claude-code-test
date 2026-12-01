@@ -45,6 +45,8 @@ def main(argv=None) -> int:
                                           "カンマ区切りで複数指定すると、列ごとに計算（例: CX-5,CX-30,CX-60）")
     p_pe.add_argument("--date-col", help="CSV / Excel の日付の列名（省略時は 1 列目）")
     p_pe.add_argument("--with-interval", action="store_true", help="下限・上限（区間）も出す")
+    p_pe.add_argument("--period", help="合計を出す期間（例: 2027-04-01~2028-03-31。カンマ区切りで複数）。"
+                                       "週の値は中央値で足し算できないため、期間の合計はこの指定で出す")
     p_pe.add_argument("--history", action="store_true", help="入力データの実績の各週も同じ ①②③ で出す")
     p_pe.add_argument("--channel", default="tv", help="チャネル名（既定 tv）")
     p_pe.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
@@ -188,7 +190,8 @@ def _plan_effects(cfg, args) -> int:
             plan, kind = parse_any_plan(Path(args.plan).read_text(encoding="utf-8"), args.value_col)
     if kind == "series":
         # 実績期間から予定まで続く系列: 1 本で計算し、レポートも出す
-        res = series_effects(md, mmm, posterior, args.channel, plan)
+        from .plan_effects import parse_periods
+        res = series_effects(md, mmm, posterior, args.channel, plan, periods=parse_periods(args.period))
         if not args.with_interval:
             res = drop_intervals(res)
         out = cfg.output_dir / f"plan_effects_{args.channel}.csv"
@@ -196,7 +199,7 @@ def _plan_effects(cfg, args) -> int:
         rep_path = cfg.output_dir / f"plan_effects_{args.channel}.html"
         build_plan_report(rep_path, cfg=cfg, res=res)
         unit = res.attrs["unit"]
-        for _, t in res[res["区分"].astype(str).str.startswith(("小計", "合計"))].iterrows():
+        for _, t in res[res["区分"].astype(str).str.startswith(("小計", "期間合計", "合計"))].iterrows():
             print(f"[{t['区分']}] {t[f'出稿量（{unit}）']:,.0f} {unit}: ① {t['① その週のみ']:,.1f} ／ "
                   f"② {t['② その週の合計（持ち越し込み）']:,.1f} ／ ③ {t['③ 長期効果（その週の出稿分）']:,.1f}")
         if res.attrs.get("diff_weeks"):
@@ -243,7 +246,7 @@ def _plan_effects_multi(cfg, args, md, mmm, posterior, value_cols: list[str]) ->
 
     import pandas as pd
 
-    from .plan_effects import drop_intervals, load_plan_file, parse_weekly_table, series_effects
+    from .plan_effects import drop_intervals, load_plan_file, parse_periods, parse_weekly_table, series_effects
     from .plan_report import build_plan_report
 
     path = Path(args.plan)
@@ -257,7 +260,7 @@ def _plan_effects_multi(cfg, args, md, mmm, posterior, value_cols: list[str]) ->
         if not (series["value"] > 0).any():
             print(f"[{col}] 出稿のある週がないため飛ばしました")
             continue
-        res = series_effects(md, mmm, posterior, args.channel, series, name=col)
+        res = series_effects(md, mmm, posterior, args.channel, series, name=col, periods=parse_periods(args.period))
         if not args.with_interval:
             res = drop_intervals(res)
         safe = _re.sub(r"[^0-9A-Za-z_\-]+", "_", col)
@@ -273,6 +276,13 @@ def _plan_effects_multi(cfg, args, md, mmm, posterior, value_cols: list[str]) ->
                         f"出稿量（{unit}）": t[f"出稿量（{unit}）"],
                         "① その週のみ": t["① その週のみ"], "② その週の合計（持ち越し込み）": t["② その週の合計（持ち越し込み）"],
                         "③ 長期効果（その週の出稿分）": t["③ 長期効果（その週の出稿分）"]})
+        for _, pr in res[res["区分"].astype(str).str.startswith("期間合計")].iterrows():
+            tag = pr["区分"].replace("期間合計", "")
+            summary[-1][f"出稿量{tag}"] = pr[f"出稿量（{unit}）"]
+            for key in ("① その週のみ", "② その週の合計（持ち越し込み）", "③ 長期効果（その週の出稿分）"):
+                summary[-1][f"{key}{tag}"] = pr[key]
+            print(f"   [{pr['区分']}] {pr[f'出稿量（{unit}）']:,.0f} {unit}: ① {pr['① その週のみ']:,.1f} ／ "
+                  f"② {pr['② その週の合計（持ち越し込み）']:,.1f} ／ ③ {pr['③ 長期効果（その週の出稿分）']:,.1f}")
         print(f"[{col}] {summary[-1]['週数']} 週、{t[f'出稿量（{unit}）']:,.0f} {unit}: ① {t['① その週のみ']:,.1f} ／ "
               f"② {t['② その週の合計（持ち越し込み）']:,.1f} ／ ③ {t['③ 長期効果（その週の出稿分）']:,.1f}"
               + ("" if res.attrs.get("compared") else "（推定データとは別の系列として計算）"))

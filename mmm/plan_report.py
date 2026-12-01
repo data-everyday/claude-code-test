@@ -68,7 +68,7 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
     w_txt = "、".join(f"w{j} = {v:.3f}" for j, v in enumerate(w) if v >= 0.001 or j == 0)
 
     tot = res[res["区分"].astype(str).isin(["合計"]) | res["週の初日"].astype(str).eq("合計")].iloc[-1]
-    subs = res[res["区分"].astype(str).str.startswith("小計")] if "区分" in res else res.iloc[0:0]
+    subs = res[res["区分"].astype(str).str.startswith(("小計", "期間合計"))] if "区分" in res else res.iloc[0:0]
 
     has_iv = f"{C1}_下限" in res.columns
 
@@ -86,13 +86,13 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
 
     sub_html = ""
     if len(subs):
-        sv = pd.DataFrame({"区分": subs["区分"].str.replace("小計（", "").str.rstrip("）"),
+        sv = pd.DataFrame({"区分": subs["区分"],
                            f"出稿量（{unit}）": subs[f"出稿量（{unit}）"]})
         for key in (C1, C2, C3):
             sv[key] = ([f"{m:,.0f}（{lo:,.0f}〜{hi:,.0f}）" for m, lo, hi in
                         zip(subs[key], subs[f"{key}_下限"], subs[f"{key}_上限"])] if has_iv
                        else [f"{m:,.0f}" for m in subs[key]])
-        sub_html = ('<h2>実績期間・予定の小計</h2>'
+        sub_html = ('<h2>小計・期間合計</h2>'
                     + (f'<p class="muted">括弧内は {IL} 区間（推定のサンプルごとに合計した値の区間）。</p>' if has_iv else "")
                     + f'<div class="scroll">{_table(sv, {f"出稿量（{unit}）": "{:,.0f}"})}</div>')
 
@@ -124,7 +124,10 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
 <b>② その週の合計</b>：系列の最初の出稿週から持ち越しを積み上げた、その週の増分（系列の最終週で打ち切り）。
 <b>③ 長期効果</b>：その週の出稿だけを単独で行ったときに、出稿週以降に生む増分の合計（翌週以降の行には足さない）。
 飽和曲線は直線ではないので、① の合計・③ の合計は ② の合計と一致しません（出稿が重なると飽和が強く効くため）。
-アドストックの重み（減衰率・ピークの中央値で計算、w0 = 出稿週）：{w_txt}。</p>
+アドストックの重み（減衰率・ピークの中央値で計算、w0 = 出稿週）：{w_txt}。
+<b>注意：週ごとの値は「その週の中央値」なので、足し合わせても期間の合計にはなりません</b>（中央値は足し算できないため。
+特に持ち越しのピーク時期の推定がばらつく場合は、週の値の合計が実際より小さく出ます）。期間の合計は、表の「合計」「小計」
+「期間合計」の行（推定のサンプルごとに合計した値の中央値）を使ってください。</p>
 {fig_plan(res, unit)}
 {sub_html}
 <h2>週ごとの数値</h2>

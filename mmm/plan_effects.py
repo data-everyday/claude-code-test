@@ -266,8 +266,41 @@ def _matches_model_data(md: ModelData, i: int, series: pd.DataFrame) -> bool:
     return bool(m.sum() >= 3 and (np.abs(used[m] - v[m]) < 1e-6).mean() >= 0.8)
 
 
+def _period_rows(s: pd.DataFrame, draws: dict, periods, unit: str, extra: dict) -> list[dict]:
+    """指定期間ごとの合計の行。推定のサンプルごとに期間内の週を合計し、その中央値と区間を返す
+    （週ごとの中央値を足した値とは一致しない。週の値は中央値なので足し算できないため）。"""
+    lo_q, hi_q = interval_bounds()
+    rows = []
+    for a, b in periods or []:
+        a_, b_ = pd.Timestamp(a), pd.Timestamp(b)
+        mask = ((s["date"] >= a_) & (s["date"] <= b_)).to_numpy()
+        row = {"区分": f"期間合計（{a_:%Y-%m-%d}〜{b_:%Y-%m-%d}）", "週の初日": "",
+               f"出稿量（{unit}）": float(s["value"][mask].sum()), **extra}
+        for key, e in draws.items():
+            tot = e[:, mask].sum(axis=1)
+            row[key] = float(np.median(tot))
+            row[f"{key}_下限"] = float(np.quantile(tot, lo_q))
+            row[f"{key}_上限"] = float(np.quantile(tot, hi_q))
+        rows.append(row)
+    return rows
+
+
+def parse_periods(text: str) -> list[tuple[str, str]]:
+    """'2027-04-01~2028-03-31, 2026-10-01~2027-03-31' → [(開始, 終了), ...]（~ または 〜 区切り）。"""
+    out = []
+    for item in re.split(r"[,、\n]+", (text or "").strip()):
+        if not item.strip():
+            continue
+        parts = re.split(r"\s*[~〜]\s*|\s+-\s+", item.strip())
+        if len(parts) != 2:
+            raise ValueError(f"集計期間は「開始~終了」の形で入力してください（入力: {item}）")
+        out.append((pd.Timestamp(parts[0]).strftime("%Y-%m-%d"), pd.Timestamp(parts[1]).strftime("%Y-%m-%d")))
+    return out
+
+
 def series_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str, series: pd.DataFrame,
-                   n_draws: int = 1000, compare: bool | None = None, name: str = "") -> pd.DataFrame:
+                   n_draws: int = 1000, compare: bool | None = None, name: str = "",
+                   periods: list[tuple[str, str]] | None = None) -> pd.DataFrame:
     """実績期間から予定期間まで切れ目なく続く系列（最初に出稿した週から）について ①②③ を計算する。
     ② は系列の最初から持ち越しを積み上げる。
 
@@ -279,13 +312,19 @@ def series_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: st
     i = md.channel_names.index(channel)
     if compare is None:
         compare = _matches_model_data(md, i, s)
-    res = plan_effects(md, mmm, posterior, channel, s, n_draws=n_draws, keep_draws=compare)
+    res = plan_effects(md, mmm, posterior, channel, s, n_draws=n_draws, keep_draws=True)
+    draws = _DRAWS.pop(id(res), None)
+    unit = res.attrs["unit"]
     if not compare:
         res.insert(0, "区分", ["週"] * (len(res) - 1) + ["合計"])
+        attrs = dict(res.attrs)
+        pr = _period_rows(s, draws, periods, unit, {})
+        if pr:
+            res = pd.concat([res.iloc[:-1], pd.DataFrame(pr), res.iloc[-1:]], ignore_index=True)
+        res.attrs.update(attrs)
         res.attrs.update({"series_name": name, "compared": False,
                           "last_data_date": pd.Timestamp(md.dates.max()).strftime("%Y-%m-%d")})
         return res
-    draws = _DRAWS.pop(id(res), None)
     last = pd.Timestamp(md.dates.max())
     model_in = pd.Series(md.spend[:, i], index=pd.to_datetime(md.dates).dt.normalize())
     wk = s["date"].dt.normalize()
@@ -312,6 +351,7 @@ def series_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: st
             row[f"{key}_上限"] = float(np.quantile(tot, hi_q))
         subs.append(row)
     attrs = dict(res.attrs)
+    subs += _period_rows(s, draws, periods, unit, {f"推定に使った値（{unit}）": np.nan, "差": ""})
     res = pd.concat([res.iloc[:-1], pd.DataFrame(subs), res.iloc[-1:]], ignore_index=True)
     res.attrs.update(attrs)
     res.attrs.update({"series_name": name, "compared": True, "last_data_date": last.strftime("%Y-%m-%d"),

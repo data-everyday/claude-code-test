@@ -1105,3 +1105,28 @@ def test_plan_effects_multi_columns(tmp_path):
     allc = pd.read_csv(cfg.output_dir / "plan_effects_tv_all.csv")
     assert set(allc["系列"]) == {"A", "B"}
     assert (cfg.output_dir / "plan_effects_tv_B.html").exists()
+
+
+def test_period_totals_are_median_of_sums(tmp_path):
+    """期間合計は「サンプルごとの合計の中央値」で、週の中央値の合計とは別物。区間の中に収まる。"""
+    from mmm.plan_effects import parse_periods, series_effects
+
+    path = _write_cfg(tmp_path)
+    cfg = load_config(path)
+    df = pd.read_csv(tmp_path / "d.csv")
+    md = build_model_data(validate_dataframe(df, cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    fit = mmm.fit()
+    weeks = pd.date_range("2030-01-07", periods=30, freq="7D")
+    series = pd.DataFrame({"date": weeks, "value": [500.0] * 5 + [0.0] * 10 + [500.0] * 5 + [0.0] * 10})
+    per = parse_periods("2030-01-07~2030-04-21, 2030-04-22〜2030-08-01")
+    res = series_effects(md, mmm, fit.posterior, "tv", series, n_draws=200, compare=False, periods=per)
+    rows = res[res["区分"].astype(str).str.startswith("期間合計")]
+    assert len(rows) == 2 and list(rows["出稿量（円）"]) == [2500.0, 2500.0]
+    c2 = "② その週の合計（持ち越し込み）"
+    for _, r in rows.iterrows():
+        assert r[f"{c2}_下限"] <= r[c2] <= r[f"{c2}_上限"]
+    wk = res[res["区分"] == "週"]
+    total = res[res["区分"] == "合計"].iloc[0]
+    assert total[c2] == pytest.approx(rows[c2].sum(), rel=0.35)  # 合計 ≈ 2 期間の和（中央値なので完全には一致しない）
+    assert wk[c2].sum() > 0
