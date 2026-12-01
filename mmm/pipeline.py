@@ -136,7 +136,7 @@ def run(cfg: Config) -> dict:
     if fit.diagnostics.get("summary") is not None:
         fit.diagnostics["summary"].to_csv(out / "posterior_summary.csv")
     from .data import data_fingerprint
-    (out / "data_fingerprint.txt").write_text(data_fingerprint(md))
+    (out / "data_fingerprint.txt").write_text(data_fingerprint(md, cfg))
     try:
         fit.idata.to_netcdf(str(out / "posterior.nc"))
     except Exception as e:  # pragma: no cover

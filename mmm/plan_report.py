@@ -77,6 +77,21 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
         return f'<div class="kpi"><span>{label}</span><b>{tot[key]:,.0f}{U}</b>{iv}</div>'
 
 
+    if res.attrs.get("weekly_method", "median") == "allocated":
+        method_note = ("<b>週ごとの値の出し方</b>：合計は「推定のサンプルごとに合計した値の中央値」で、それを、どの週にどれだけ"
+                       "効果が出るかの平均的な割合で各週に配分しています。<b>週の値を足すと、合計・小計・期間合計に一致します。</b>")
+    else:
+        method_note = ("<b>注意：週ごとの値は「その週の中央値」なので、足し合わせても期間の合計にはなりません</b>。期間の合計は"
+                       "「合計」「小計」「期間合計」の行を使ってください。")
+    ad = res.attrs.get("adstock")
+    tq = res.attrs.get("theta_q")
+    ad_txt = ""
+    if ad == "delayed" and tq:
+        ad_txt = (f'<p class="muted">TV の持ち越しの形：<b>delayed（遅れてピークが来る）</b>。ピークの時期の推定は 出稿の '
+                  f'{tq[1]:.1f} 週後（10〜90% の範囲 {tq[0]:.1f}〜{tq[2]:.1f} 週後）。この幅が大きいほど、どの週に効果が出るかの'
+                  '不確かさが大きくなります（④ の「delayed のピーク上限」や geometric で小さくできます）。</p>')
+    elif ad == "geometric":
+        ad_txt = '<p class="muted">TV の持ち越しの形：<b>geometric（出稿した週がピークで、その後減衰）</b>。</p>'
     weeks = len(_weekly_rows(res))
     head = (f'<div class="kpis">'
             f'<div class="kpi"><span>対象</span><b>{html.escape(ch)}：{weeks} 週</b>'
@@ -117,6 +132,7 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
 <p class="muted">生成日時 {datetime.now():%Y-%m-%d %H:%M} ／ KPI {K} ／ 推定に使ったデータの最終週
 {html.escape(res.attrs.get("last_data_date", "—"))}（それより後は「予定」）</p>
 {head}
+{ad_txt}
 {diff_html}
 <h2>週ごとの効果</h2>
 <p class="muted">数値はすべて「増分{K}（{U or "単位"}）」で、推定の中央値{f"（区間は {IL}）" if has_iv else ""}。
@@ -125,9 +141,7 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
 <b>③ 長期効果</b>：その週の出稿だけを単独で行ったときに、出稿週以降に生む増分の合計（翌週以降の行には足さない）。
 飽和曲線は直線ではないので、① の合計・③ の合計は ② の合計と一致しません（出稿が重なると飽和が強く効くため）。
 アドストックの重み（減衰率・ピークの中央値で計算、w0 = 出稿週）：{w_txt}。
-<b>注意：週ごとの値は「その週の中央値」なので、足し合わせても期間の合計にはなりません</b>（中央値は足し算できないため。
-特に持ち越しのピーク時期の推定がばらつく場合は、週の値の合計が実際より小さく出ます）。期間の合計は、表の「合計」「小計」
-「期間合計」の行（推定のサンプルごとに合計した値の中央値）を使ってください。</p>
+{method_note}</p>
 {fig_plan(res, unit)}
 {sub_html}
 <h2>週ごとの数値</h2>

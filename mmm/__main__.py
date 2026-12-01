@@ -45,6 +45,9 @@ def main(argv=None) -> int:
                                           "カンマ区切りで複数指定すると、列ごとに計算（例: CX-5,CX-30,CX-60）")
     p_pe.add_argument("--date-col", help="CSV / Excel の日付の列名（省略時は 1 列目）")
     p_pe.add_argument("--with-interval", action="store_true", help="下限・上限（区間）も出す")
+    p_pe.add_argument("--weekly", choices=["allocated", "median"], default="allocated",
+                      help="週ごとの値の出し方: allocated = 合計（中央値）を平均的な週の形で配分（既定。週の値を足すと合計に一致）"
+                           " / median = 週ごとの中央値")
     p_pe.add_argument("--period", help="合計を出す期間（例: 2027-04-01~2028-03-31。カンマ区切りで複数）。"
                                        "週の値は中央値で足し算できないため、期間の合計はこの指定で出す")
     p_pe.add_argument("--history", action="store_true", help="入力データの実績の各週も同じ ①②③ で出す")
@@ -126,7 +129,7 @@ def _simulate(cfg, args) -> int:
     md = build_model_data(load_dataframe(cfg), cfg)
     posterior = load_posterior(post_path)
     from .data import check_fingerprint
-    _msg = check_fingerprint(md, post_path.parent)
+    _msg = check_fingerprint(md, post_path.parent, cfg)
     if _msg:
         print("❌ " + _msg)
         return 1
@@ -163,7 +166,7 @@ def _plan_effects(cfg, args) -> int:
     md = build_model_data(load_dataframe(cfg), cfg)
     posterior = load_posterior(post_path)
     from .data import check_fingerprint
-    _msg = check_fingerprint(md, post_path.parent)
+    _msg = check_fingerprint(md, post_path.parent, cfg)
     if _msg:
         print("❌ " + _msg)
         return 1
@@ -191,7 +194,8 @@ def _plan_effects(cfg, args) -> int:
     if kind == "series":
         # 実績期間から予定まで続く系列: 1 本で計算し、レポートも出す
         from .plan_effects import parse_periods
-        res = series_effects(md, mmm, posterior, args.channel, plan, periods=parse_periods(args.period))
+        res = series_effects(md, mmm, posterior, args.channel, plan, periods=parse_periods(args.period),
+                             weekly=args.weekly)
         if not args.with_interval:
             res = drop_intervals(res)
         out = cfg.output_dir / f"plan_effects_{args.channel}.csv"
@@ -260,7 +264,8 @@ def _plan_effects_multi(cfg, args, md, mmm, posterior, value_cols: list[str]) ->
         if not (series["value"] > 0).any():
             print(f"[{col}] 出稿のある週がないため飛ばしました")
             continue
-        res = series_effects(md, mmm, posterior, args.channel, series, name=col, periods=parse_periods(args.period))
+        res = series_effects(md, mmm, posterior, args.channel, series, name=col, periods=parse_periods(args.period),
+                             weekly=args.weekly)
         if not args.with_interval:
             res = drop_intervals(res)
         safe = _re.sub(r"[^0-9A-Za-z_\-]+", "_", col)
@@ -322,7 +327,7 @@ def _forecast(cfg, args) -> int:
     md = build_model_data(load_dataframe(cfg), cfg)
     posterior = load_posterior(post_path)
     from .data import check_fingerprint
-    _msg = check_fingerprint(md, post_path.parent)
+    _msg = check_fingerprint(md, post_path.parent, cfg)
     if _msg:
         print("❌ " + _msg)
         return 1

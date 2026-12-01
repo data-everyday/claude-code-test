@@ -868,7 +868,7 @@ def test_plan_effects(tmp_path):
     mmm = BayesianMMM(cfg, md)
     fit = mmm.fit()
     plan = parse_weekly_plan("2026-12-07=2, 2026-12-14=1.5, 2026-12-21=0, 2026-12-28=3")
-    r = plan_effects(md, mmm, fit.posterior, "tv", plan, n_draws=200)
+    r = plan_effects(md, mmm, fit.posterior, "tv", plan, n_draws=200, weekly="median")
     wk, tot = r.iloc[:-1], r.iloc[-1]
     assert tot["週の初日"] == "合計" and tot["出稿量（GRP）"] == pytest.approx(6.5)
     assert not any("円" in c for c in r.columns)  # GRP だけ（金額の列なし）
@@ -906,7 +906,7 @@ def test_history_effects_and_reconcile(tmp_path):
     md = build_model_data(validate_dataframe(df, cfg), cfg)
     mmm = BayesianMMM(cfg, md)
     fit = mmm.fit()
-    h = history_effects(md, mmm, fit.posterior, "tv", n_draws=100)
+    h = history_effects(md, mmm, fit.posterior, "tv", n_draws=100, weekly="median")
     first = int(np.flatnonzero(df["tv_grp"].to_numpy() > 0)[0])
     assert len(h) - 1 == len(df) - first  # 最初の出稿週から最終週まで + 合計行
     assert h.iloc[-1]["出稿量（GRP）"] == pytest.approx(df["tv_grp"].sum())
@@ -1130,3 +1130,51 @@ def test_period_totals_are_median_of_sums(tmp_path):
     total = res[res["区分"] == "合計"].iloc[0]
     assert total[c2] == pytest.approx(rows[c2].sum(), rel=0.35)  # 合計 ≈ 2 期間の和（中央値なので完全には一致しない）
     assert wk[c2].sum() > 0
+
+
+def test_weekly_allocated_is_additive(tmp_path):
+    """既定（配分方式）では、週の値を足すと合計・期間合計に一致し、合計は「サンプルごとの合計の中央値」。
+    同じ量・同じ形のフライトを時期だけずらしても、期間合計は同じになる。"""
+    from mmm.plan_effects import _DRAWS, parse_periods, plan_effects, series_effects
+
+    path = _write_cfg(tmp_path)
+    cfg = load_config(path)
+    df = pd.read_csv(tmp_path / "d.csv")
+    md = build_model_data(validate_dataframe(df, cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    fit = mmm.fit()
+    weeks = pd.date_range("2030-01-07", periods=40, freq="7D")
+    a = [500.0] * 8 + [0.0] * 32
+    b = [0.0] * 20 + [500.0] * 8 + [0.0] * 12
+    per = parse_periods("2030-01-07~2030-10-06")
+    c2 = "② その週の合計（持ち越し込み）"
+    vals = []
+    for v in (a, b):
+        s_ = pd.DataFrame({"date": weeks, "value": v})
+        r = series_effects(md, mmm, fit.posterior, "tv", s_, n_draws=200, compare=False, periods=per)
+        wk = r[r["区分"] == "週"]
+        tot = r[r["区分"] == "合計"].iloc[0]
+        prd = r[r["区分"].astype(str).str.startswith("期間合計")].iloc[0]
+        assert wk[c2].sum() == pytest.approx(tot[c2], rel=1e-9)
+        assert prd[c2] == pytest.approx(tot[c2], rel=1e-9)  # 期間が全体を含む
+        vals.append(tot[c2])
+    assert vals[0] == pytest.approx(vals[1], rel=1e-6)  # 時期をずらしても同じ
+    # 合計 = サンプルごとの合計の中央値
+    p = pd.DataFrame({"date": weeks, "value": a})
+    r = plan_effects(md, mmm, fit.posterior, "tv", p, n_draws=200, keep_draws=True)
+    e = _DRAWS.pop(id(r))[c2]
+    assert r.iloc[-1][c2] == pytest.approx(float(np.median(e.sum(axis=1))), rel=1e-9)
+
+
+def test_fingerprint_detects_setting_change(tmp_path):
+    """推定後に持ち越しの形などの設定を変えたら、再推定なしのコマンドは止まる。"""
+    from mmm.__main__ import main
+    from mmm.pipeline import run
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    run(load_config(path))
+    (tmp_path / "plan.txt").write_text("2026-12-07=100, 2026-12-14=50", encoding="utf-8")
+    args = ["plan-effects", "--config", str(path), "--plan", str(tmp_path / "plan.txt")]
+    assert main(args) == 0
+    path.write_text(path.read_text().replace("adstock: delayed", "adstock: geometric"))
+    assert main(args) == 1

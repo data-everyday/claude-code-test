@@ -232,7 +232,7 @@ def changepoint_design(T: int, cp: dict) -> tuple[np.ndarray, np.ndarray]:
     return idx, np.maximum(0.0, t[:, None] - s[None, :])
 
 
-def data_fingerprint(md: ModelData) -> str:
+def data_fingerprint(md: ModelData, cfg: Config | None = None) -> str:
     """モデルに入れたデータ（日付・KPI・各チャネルの出稿量と金額・コントロール）の指紋。
     推定後にデータを変えたのに再推定していない、という取り違えを見つけるために使う。"""
     import hashlib
@@ -242,17 +242,25 @@ def data_fingerprint(md: ModelData) -> str:
     h.update("|".join(md.channel_names + md.control_names).encode())
     for a in (md.y, md.spend, md.cost, md.controls * md.control_std + md.control_mean if md.controls.size else md.controls):
         h.update(np.ascontiguousarray(np.round(np.asarray(a, dtype=float), 6)).tobytes())
+    if cfg is not None:  # モデルの設定（持ち越しの形・ラグ・ピーク上限・飽和の形・事前分布・トレンド・季節性など）
+        ch = [(c.name, c.column, c.adstock, c.saturation, c.max_lag, c.peak_max, c.spend_column,
+               c.roi_prior_mean, c.roi_prior_sd) for c in cfg.channels]
+        h.update(repr((ch, cfg.max_lag, cfg.trend, cfg.seasonality_period, cfg.seasonality_order,
+                       cfg.default_roi, cfg.start_date, cfg.end_date)).encode())
     return h.hexdigest()[:16]
 
 
-def check_fingerprint(md: ModelData, out_dir) -> str | None:
+def check_fingerprint(md: ModelData, out_dir, cfg: Config | None = None) -> str | None:
     """推定時の指紋（out_dir/data_fingerprint.txt）と今のデータを比べ、違えば説明文を返す。"""
     from pathlib import Path
 
     f = Path(out_dir) / "data_fingerprint.txt"
     if not f.exists():
         return None  # 古い版で推定した結果（指紋なし）は確認しない
-    if f.read_text().strip() != data_fingerprint(md):
-        return ("推定したときからデータ（または列・チャネルの設定）が変わっています。"
+    stored = f.read_text().strip()
+    if stored == data_fingerprint(md):  # 以前の版で保存した指紋（データのみ）。データが同じなら通す
+        return None
+    if stored != data_fingerprint(md, cfg):
+        return ("推定したときからデータ、またはモデルの設定（持ち越しの形・ラグなど）が変わっています。"
                 "先に推定（Colab の ⑤ / python -m mmm run）をやり直してください")
     return None

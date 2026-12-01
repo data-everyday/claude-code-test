@@ -79,8 +79,24 @@ def parse_weekly_plan(text: str) -> pd.DataFrame:
     return df
 
 
+WEEKLY_METHODS = ("allocated", "median")
+
+
+def _allocate(e: np.ndarray) -> np.ndarray:
+    """週ごとの表示値（足し算できる形）。期間全体の合計を「サンプルごとの合計の中央値」にそろえ、
+    それを週ごとの平均の形（どの週にどれだけ効果が出るかの平均的な割合）で各週に配分する。
+    週の値を足すと合計に一致し、フライトの組み方による見かけの差（中央値の足し算のずれ）が出ない。"""
+    mean_w = e.mean(axis=0)
+    s = mean_w.sum()
+    if s <= 0:
+        return np.zeros(e.shape[1])
+    return mean_w * (float(np.median(e.sum(axis=1))) / s)
+
+
 def plan_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str, plan: pd.DataFrame,
-                 n_draws: int = 1000, keep_draws: bool = False) -> pd.DataFrame:
+                 n_draws: int = 1000, keep_draws: bool = False, weekly: str = "allocated") -> pd.DataFrame:
+    """weekly: 週ごとの値の出し方。"allocated"（既定）= 合計の中央値を平均的な週の形で配分（週の値を足すと合計に一致）、
+    "median" = 週ごとの中央値（足しても合計の中央値とは一致しない）。"""
     """出稿プラン（plan: date, value。value はモデルの入力の単位 = GRP のチャネルは GRP）に対する
     週ごとの ①②③（中央値と区間）。最後に合計の行を付ける（合計の区間は、サンプルごとの合計の分位点）。"""
     if channel not in md.channel_names:
@@ -112,6 +128,9 @@ def plan_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str,
 
     unit = md.units[i] or "円"
 
+    if weekly not in WEEKLY_METHODS:
+        raise ValueError(f"weekly は {WEEKLY_METHODS} のいずれか: {weekly}")
+
     def stats(e):
         r = np.median(e, axis=0), np.quantile(e, lo_q, axis=0), np.quantile(e, hi_q, axis=0)
         return tuple(np.where(np.abs(v) < 1e-9, 0.0, v) for v in r)  # 2e-285 のような極小値は 0 に
@@ -119,6 +138,8 @@ def plan_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str,
     cols = {}
     for key, e in (("① その週のみ", e1), ("② その週の合計（持ち越し込み）", e2), ("③ 長期効果（その週の出稿分）", e3)):
         m, lo, hi = stats(e)
+        if weekly == "allocated":
+            m = _allocate(e)
         cols[key] = (m, lo, hi, e.sum(axis=1))
     out = pd.DataFrame({"週の初日": plan["date"].dt.strftime("%Y-%m-%d"),
                         f"出稿量（{unit}）": plan["value"].to_numpy(dtype=float)})
@@ -135,7 +156,10 @@ def plan_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str,
     # 重みの目安: 減衰率 α・ピーク θ の中央値で計算した重み（ラグごとの中央値は合計が 1 にならないため）
     med = {"alpha": np.median(p["alpha"], axis=0, keepdims=True), "theta": np.median(p["theta"], axis=0, keepdims=True)}
     w_med = adstock_weights_np(mmm.spec, med["alpha"], med["theta"])[0, :L, i]
-    out.attrs.update({"channel": channel, "unit": unit, "max_lag": L, "weights_at_median": w_med.tolist()})
+    out.attrs.update({"channel": channel, "unit": unit, "max_lag": L, "weights_at_median": w_med.tolist(),
+                      "weekly_method": weekly, "adstock": "delayed" if mmm.spec.is_delayed[i] else "geometric",
+                      "theta_q": ([float(np.quantile(p["theta"][:, i], q)) for q in (0.1, 0.5, 0.9)]
+                                  if mmm.spec.is_delayed[i] else None)})
     if keep_draws:
         _DRAWS[id(out)] = {"① その週のみ": e1, "② その週の合計（持ち越し込み）": e2, "③ 長期効果（その週の出稿分）": e3}
     return out
@@ -153,10 +177,10 @@ def history_plan(md: ModelData, channel: str) -> pd.DataFrame:
 
 
 def history_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str,
-                    n_draws: int = 1000) -> pd.DataFrame:
+                    n_draws: int = 1000, weekly: str = "allocated") -> pd.DataFrame:
     """実績期間の各週について、出稿プランと同じ意味の ①②③（② は最初の出稿週から積み上げた持ち越し込み。
     それより前の出稿は 0 = データ上も 0）。"""
-    return plan_effects(md, mmm, posterior, channel, history_plan(md, channel), n_draws=n_draws)
+    return plan_effects(md, mmm, posterior, channel, history_plan(md, channel), n_draws=n_draws, weekly=weekly)
 
 
 def combine_history_and_plan(hist: pd.DataFrame | None, plan: pd.DataFrame | None) -> pd.DataFrame:
@@ -266,9 +290,11 @@ def _matches_model_data(md: ModelData, i: int, series: pd.DataFrame) -> bool:
     return bool(m.sum() >= 3 and (np.abs(used[m] - v[m]) < 1e-6).mean() >= 0.8)
 
 
-def _period_rows(s: pd.DataFrame, draws: dict, periods, unit: str, extra: dict) -> list[dict]:
-    """指定期間ごとの合計の行。推定のサンプルごとに期間内の週を合計し、その中央値と区間を返す
-    （週ごとの中央値を足した値とは一致しない。週の値は中央値なので足し算できないため）。"""
+def _period_rows(s: pd.DataFrame, draws: dict, periods, unit: str, extra: dict,
+                 shown: dict | None = None) -> list[dict]:
+    """指定期間ごとの合計の行。shown（週ごとの表示値、足し算できる配分方式）があれば、その期間内の和
+    （= 表の週の値を足した値）。なければ推定のサンプルごとに期間内の週を合計した値の中央値。
+    区間は、いずれもサンプルごとの期間合計の分位点。"""
     lo_q, hi_q = interval_bounds()
     rows = []
     for a, b in periods or []:
@@ -278,7 +304,7 @@ def _period_rows(s: pd.DataFrame, draws: dict, periods, unit: str, extra: dict) 
                f"出稿量（{unit}）": float(s["value"][mask].sum()), **extra}
         for key, e in draws.items():
             tot = e[:, mask].sum(axis=1)
-            row[key] = float(np.median(tot))
+            row[key] = float(shown[key][mask].sum()) if shown is not None else float(np.median(tot))
             row[f"{key}_下限"] = float(np.quantile(tot, lo_q))
             row[f"{key}_上限"] = float(np.quantile(tot, hi_q))
         rows.append(row)
@@ -300,7 +326,7 @@ def parse_periods(text: str) -> list[tuple[str, str]]:
 
 def series_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: str, series: pd.DataFrame,
                    n_draws: int = 1000, compare: bool | None = None, name: str = "",
-                   periods: list[tuple[str, str]] | None = None) -> pd.DataFrame:
+                   periods: list[tuple[str, str]] | None = None, weekly: str = "allocated") -> pd.DataFrame:
     """実績期間から予定期間まで切れ目なく続く系列（最初に出稿した週から）について ①②③ を計算する。
     ② は系列の最初から持ち越しを積み上げる。
 
@@ -312,13 +338,15 @@ def series_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: st
     i = md.channel_names.index(channel)
     if compare is None:
         compare = _matches_model_data(md, i, s)
-    res = plan_effects(md, mmm, posterior, channel, s, n_draws=n_draws, keep_draws=True)
+    res = plan_effects(md, mmm, posterior, channel, s, n_draws=n_draws, keep_draws=True, weekly=weekly)
     draws = _DRAWS.pop(id(res), None)
     unit = res.attrs["unit"]
+    # 配分方式では、小計・期間合計 = 表の週の値の和（足し算がそろう）
+    shown = ({k: res[k].iloc[:-1].to_numpy(dtype=float) for k in draws} if weekly == "allocated" else None)
     if not compare:
         res.insert(0, "区分", ["週"] * (len(res) - 1) + ["合計"])
         attrs = dict(res.attrs)
-        pr = _period_rows(s, draws, periods, unit, {})
+        pr = _period_rows(s, draws, periods, unit, {}, shown)
         if pr:
             res = pd.concat([res.iloc[:-1], pd.DataFrame(pr), res.iloc[-1:]], ignore_index=True)
         res.attrs.update(attrs)
@@ -346,12 +374,12 @@ def series_effects(md: ModelData, mmm: BayesianMMM, posterior: dict, channel: st
                f"推定に使った値（{unit}）": float(np.nansum(used[mask])) if name == "実績期間" else np.nan, "差": ""}
         for key, e in draws.items():
             tot = e[:, mask].sum(axis=1)
-            row[key] = float(np.median(tot))
+            row[key] = float(shown[key][mask].sum()) if shown is not None else float(np.median(tot))
             row[f"{key}_下限"] = float(np.quantile(tot, lo_q))
             row[f"{key}_上限"] = float(np.quantile(tot, hi_q))
         subs.append(row)
     attrs = dict(res.attrs)
-    subs += _period_rows(s, draws, periods, unit, {f"推定に使った値（{unit}）": np.nan, "差": ""})
+    subs += _period_rows(s, draws, periods, unit, {f"推定に使った値（{unit}）": np.nan, "差": ""}, shown)
     res = pd.concat([res.iloc[:-1], pd.DataFrame(subs), res.iloc[-1:]], ignore_index=True)
     res.attrs.update(attrs)
     res.attrs.update({"series_name": name, "compared": True, "last_data_date": last.strftime("%Y-%m-%d"),
