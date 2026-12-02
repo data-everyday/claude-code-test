@@ -252,7 +252,7 @@ def build_forecast_plan(*, weeks: int, grp_channel: str = "", grp_column: str = 
 
 
 # Colab ノートブックの版（ノートブック側の版がこれより古いと ① で注意を出す）
-NOTEBOOK_VERSIONS = {"cx5": "2026-12-01b"}
+NOTEBOOK_VERSIONS = {"cx5": "2026-12-02a"}
 
 
 def check_notebook_version(kind: str, version: str) -> str | None:
@@ -292,3 +292,77 @@ def channel_check(cfg_dict: dict, columns) -> tuple[pd.DataFrame, list[str]]:
                 warns.append(f"⚠ {c['name']}: 金額の列「{c['column']}」でモデル化します。GRP で推定する場合は、"
                              f"列名を「{twin}」、広告費列を「{c['column']}」にして ④ を再実行してください")
     return pd.DataFrame(rows), warns
+
+
+def parse_amount(text) -> float:
+    """金額の文字列 → 数値。'5000万' '1.2億' '30,000,000' '3e7' '¥5,000' など。"""
+    t = str(text).strip().replace(",", "").replace("，", "").replace("¥", "").replace("￥", "").replace("円", "")
+    mult = 1.0
+    if t.endswith("億"):
+        mult, t = 1e8, t[:-1]
+    elif t.endswith("万"):
+        mult, t = 1e4, t[:-1]
+    try:
+        return float(t) * mult
+    except ValueError as e:
+        raise ValueError(f"金額として読めません: {text}（例: 5000万、1.2億、30000000）") from e
+
+
+def _bound_value(text):
+    """上下限の値: 倍率（例 0.8, 1.5）か金額（例 5000万, 2億, 30000000）。100 以上か 万/億/円 付きは金額とみなす。"""
+    t = str(text).strip()
+    if any(u in t for u in ("万", "億", "円", "¥", "￥")):
+        return "amount", parse_amount(t)
+    v = parse_amount(t)
+    return ("amount", v) if v >= 100 else ("mult", v)
+
+
+def build_optimization(*, method: str = "総予算を固定して配分し直す", additional_budget="", allocate_to: str = "",
+                       fixed: str = "", bounds: str = "", lower: float = 0.7, upper: float = 1.3,
+                       period_weeks: int = 52, total_budget="") -> dict:
+    """Colab フォームの値 → optimization の設定。
+
+    method        : "総予算を固定して配分し直す" / "追加予算を配分する"
+    allocate_to   : 動かす媒体（カンマ区切り。空欄 = すべて）
+    fixed         : 金額を固定する媒体 `媒体=現状` または `媒体=金額`（カンマ区切り）
+    bounds        : 媒体別の上下限 `媒体=下限~上限`（倍率 0.8~1.5 か、金額 5000万~2億。片側だけなら `~2億` / `0.9~`）
+    lower / upper : 全媒体共通の倍率の下限・上限（追加予算のときの下限は既定で 1.0 = 減らさない）
+    """
+    out: dict = {"enabled": True, "period_weeks": int(period_weeks)}
+    if method == "追加予算を配分する":
+        add = parse_amount(additional_budget) if str(additional_budget).strip() else 0.0
+        if add <= 0:
+            raise ValueError("追加予算（円）を入力してください（例: 5000万）")
+        out["additional_budget"] = add
+        out["lower_bound"] = max(float(lower), 1.0) if lower else 1.0
+    else:
+        out["lower_bound"] = float(lower)
+        if str(total_budget).strip() and parse_amount(total_budget) > 0:
+            out["total_budget"] = parse_amount(total_budget)
+    out["upper_bound"] = float(upper)
+    alloc = [a.strip() for a in (allocate_to or "").replace("、", ",").split(",") if a.strip()]
+    if alloc:
+        out["allocate_to"] = alloc
+    fx = {}
+    for item in [x.strip() for x in (fixed or "").replace("、", ",").replace("＝", "=").split(",") if x.strip()]:
+        if "=" not in item:
+            raise ValueError(f"金額の固定は「媒体=現状」か「媒体=金額」で入力してください（入力: {item}）")
+        k, v = (p.strip() for p in item.split("=", 1))
+        fx[k] = "current" if v in ("現状", "現状のまま", "current", "") else parse_amount(v)
+    if fx:
+        out["fixed"] = fx
+    cb = {}
+    for item in [x.strip() for x in (bounds or "").replace("、", ",").replace("＝", "=").split(",") if x.strip()]:
+        if "=" not in item or not any(t in item for t in ("~", "〜")):
+            raise ValueError(f"上下限は「媒体=下限~上限」で入力してください（入力: {item}）")
+        k, v = (p.strip() for p in item.split("=", 1))
+        lo_t, hi_t = (p.strip() for p in v.replace("〜", "~").split("~", 1))
+        d = {}
+        for side, t in (("lower", lo_t), ("upper", hi_t)):
+            if t:
+                kind, val = _bound_value(t)
+                d[side if kind == "mult" else f"{side}_amount"] = val
+        cb[k] = d
+    if cb:
+        out["channel_bounds"] = cb
+    return out

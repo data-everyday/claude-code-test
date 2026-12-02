@@ -920,9 +920,9 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                 "current_contribution": "{:,.0f}", "optimal_contribution": "{:,.0f}",
                 "spend_change_pct": "{:+.1f}%"}
         opt_html = f"""
-<h2>予算最適化①：予算を変えずに{K}を最大化</h2>
+<h2>予算最適化①：{"追加予算 " + f"{opt.get('additional_budget') or 0:,.0f}" + " を配分して" if opt.get("additional_budget") else "予算を変えずに"}{K}を最大化</h2>
 <p class="muted">対象期間 {opt['period_start']:%Y-%m-%d} 〜 {opt['period_end']:%Y-%m-%d}（{opt['period_weeks']} 週）、
-総予算 {opt['budget']:,.0f}（変えない）。各チャネルは実績の週次パターンを維持したまま倍率を調整（上下限内）し、
+総予算 {opt['budget']:,.0f}{"（現状 " + f"{opt.get('current_budget', 0):,.0f}" + " ＋ 追加 " + f"{opt.get('additional_budget') or 0:,.0f}" + "）" if opt.get("additional_budget") else "（変えない）"}。各チャネルは実績の週次パターンを維持したまま倍率を調整（上下限内）し、
 広告による増分{K}が最大になる配分を求めます。期間外へ持ち越す adstock 効果は含みません。</p>
 <div class="kpis">
 <div class="kpi"><span>現状の広告貢献</span><b>{opt['current_total_contribution']:,.0f}</b></div>

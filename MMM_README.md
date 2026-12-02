@@ -258,6 +258,24 @@ economics:
 自社の広告依存度に合わせて `ad_share` を調整し（広告依存が低い 0.1 / 高い 0.3 など）、
 リフト試験があるチャネルは `roi_prior` で個別に指定してください。
 
+## 予算配分の最適化（再推定なし）
+`python -m mmm optimize --opt-file opt.yaml` で、保存済みの推定結果を使って予算配分を最適化（`budget_allocation.csv` / `.html`）。
+直近 `period_weeks` 週の週次の出稿パターンを保ったまま、媒体ごとの金額（倍率）を変えて、広告による増分 KPI（中央値）を最大化する。
+
+```yaml
+optimization:
+  period_weeks: 52
+  additional_budget: 50000000      # 追加予算（円）。総予算 = 現状 + 追加。省略時は総予算を固定して配分し直す
+  allocate_to: [youtube, search]   # 動かす媒体（省略 = すべて）。それ以外は現状のまま
+  fixed: {tv: current, ooh: 50000000}  # 現状のまま / 指定の金額に固定
+  lower_bound: 1.0                 # 全媒体共通の倍率の下限（追加予算のときの既定 1.0 = 減らさない）
+  upper_bound: 1.5
+  channel_bounds:                  # 媒体別（倍率 lower/upper か、金額 lower_amount/upper_amount）
+    search: {upper: 1.3}
+    social: {upper_amount: 500000000}
+```
+Colab は「（任意）予算配分の最適化」のセル（金額は `5000万`、`1.2億` のように入力可）。
+
 ## 学習期間
 - 学習に使うのは、データの中で **KPI（目的変数）に値がある週**。先頭・末尾の KPI が空欄の週（今後の出稿予定を書き足した行など）は自動で除き、途中に空欄があればエラー（0 で埋めると「KPI = 0 の週」として学習してしまうため）。
 - `data.start_date` / `data.end_date` で学習期間を明示できる（Colab は ④ の「学習期間」）。データに行を書き足しても学習期間が変わらないよう、終了日を決めておくのがおすすめ。

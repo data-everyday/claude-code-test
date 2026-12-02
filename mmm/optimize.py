@@ -3,6 +3,14 @@
 直近 period_weeks 週の支出パターンを維持したまま、チャネルごとの倍率 m_c を決める。
   - optimize_budget: Σ_c m_c * spend_c = 総予算 の下で、期待貢献（事後平均）を最大化
   - minimize_spend : 期待貢献 ≥ 目標（既定 = 現状の貢献）の下で、総予算を最小化
+
+optimization の設定（どちらの最適化にも共通）:
+  lower_bound / upper_bound : 全チャネル共通の現状比倍率の下限・上限（既定 0.7 / 1.3）
+  channel_bounds            : {チャネル: {lower, upper}}。倍率（例 0.8）か、金額（lower_amount / upper_amount）
+  fixed                     : {チャネル: "current" | 金額}。現状のまま、または指定の金額に固定（最適化しない）
+  allocate_to               : [チャネル, ...]。ここに挙げたチャネルだけを動かす（それ以外は現状のまま）
+  additional_budget         : 追加予算（金額）。総予算 = 現状の合計 + 追加予算（total_budget より優先）。
+                              追加予算のときは、動かすチャネルの下限の既定を「現状」（減らさない）にする
 """
 from __future__ import annotations
 
@@ -19,6 +27,56 @@ from .model import BayesianMMM, FitResult
 log = logging.getLogger(__name__)
 
 
+def channel_bounds(names: list[str], cur_spend: np.ndarray, opt_cfg: dict) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """チャネルごとの倍率の下限・上限と、各チャネルの扱い（"最適化" / "現状のまま" / "金額を固定"）。"""
+    C = len(names)
+    additional = bool(opt_cfg.get("additional_budget"))
+    lb = np.full(C, float(opt_cfg.get("lower_bound", 1.0 if additional else 0.7)))
+    ub = np.full(C, float(opt_cfg.get("upper_bound", 1.3)))
+    if additional and "lower_bound" not in opt_cfg:
+        lb[:] = 1.0  # 追加予算は、動かすチャネルを現状から減らさない
+    status = ["最適化"] * C
+    unknown = [n for n in list((opt_cfg.get("channel_bounds") or {}).keys()) + list((opt_cfg.get("fixed") or {}).keys())
+               + list(opt_cfg.get("allocate_to") or []) if n not in names]
+    if unknown:
+        raise ValueError(f"最適化の設定にないチャネル名があります: {sorted(set(unknown))}。チャネル: {names}")
+    for i, n in enumerate(names):
+        b = (opt_cfg.get("channel_bounds") or {}).get(n, {})
+        cs = cur_spend[i]
+        if "lower_amount" in b:
+            lb[i] = float(b["lower_amount"]) / cs if cs > 0 else 1.0
+        if "upper_amount" in b:
+            ub[i] = float(b["upper_amount"]) / cs if cs > 0 else 1.0
+        lb[i] = b.get("lower", lb[i])
+        ub[i] = b.get("upper", ub[i])
+    alloc = opt_cfg.get("allocate_to")
+    if alloc:
+        for i, n in enumerate(names):
+            if n not in alloc:
+                lb[i] = ub[i] = 1.0
+                status[i] = "現状のまま"
+    for n, v in (opt_cfg.get("fixed") or {}).items():
+        i = names.index(n)
+        if str(v).strip().lower() in ("current", "現状", "現状のまま"):
+            lb[i] = ub[i] = 1.0
+            status[i] = "現状のまま"
+        else:
+            if cur_spend[i] <= 0:
+                raise ValueError(f"{n}: 対象期間の出稿が 0 のため、金額を固定できません（週次の出稿パターンがないため）")
+            lb[i] = ub[i] = float(v) / cur_spend[i]
+            status[i] = "金額を固定"
+    zero = cur_spend == 0
+    ub[zero] = lb[zero] = 1.0
+    for i in np.flatnonzero(zero):
+        status[i] = "対象期間の出稿なし"
+    if (lb > ub + 1e-12).any():
+        bad = [f"{n}（下限 {a * c:,.0f} 円 = 現状の {a:.2f} 倍 ＞ 上限 {b * c:,.0f} 円 = {b:.2f} 倍。現状 {c:,.0f} 円）"
+               for n, a, b, c in zip(names, lb, ub, cur_spend) if a > b + 1e-12]
+        raise ValueError("下限が上限より大きい媒体があります: " + "／".join(bad)
+                         + "。追加予算のときは下限が「現状」なので、上限は現状の金額以上にしてください")
+    return lb, ub, status
+
+
 def optimize_budget(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: dict) -> dict:
     T = len(md.y)
     weeks = min(int(opt_cfg.get("period_weeks") or T), T)
@@ -32,20 +90,18 @@ def optimize_budget(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: di
     if (cur_spend == 0).any():
         zero = [n for n, s in zip(names, cur_spend) if s == 0]
         log.warning("対象期間に支出 0 のチャネルがあり、倍率最適化の対象外になります: %s", zero)
-    budget = float(opt_cfg.get("total_budget") or cur_spend.sum())
+    additional = float(opt_cfg.get("additional_budget") or 0)
+    budget = (float(cur_spend.sum()) + additional if additional
+              else float(opt_cfg.get("total_budget") or cur_spend.sum()))
 
-    lb = np.full(C, float(opt_cfg.get("lower_bound", 0.7)))
-    ub = np.full(C, float(opt_cfg.get("upper_bound", 1.3)))
-    for i, n in enumerate(names):
-        b = (opt_cfg.get("channel_bounds") or {}).get(n, {})
-        lb[i] = b.get("lower", lb[i])
-        ub[i] = b.get("upper", ub[i])
-    ub[cur_spend == 0] = lb[cur_spend == 0] = 1.0
+    lb, ub, status = channel_bounds(names, cur_spend, opt_cfg)
 
     min_b, max_b = (lb * cur_spend).sum(), (ub * cur_spend).sum()
     if not (min_b - 1e-6 <= budget <= max_b + 1e-6):
         raise ValueError(f"総予算 {budget:,.0f} が上下限で実現可能な範囲 "
-                         f"[{min_b:,.0f}, {max_b:,.0f}] の外です。bounds を見直してください")
+                         f"[{min_b:,.0f}, {max_b:,.0f}] の外です。"
+                         + ("動かす媒体の上限を上げるか、追加予算を減らしてください" if budget > max_b
+                            else "下限を下げるか、予算を増やしてください"))
 
     params = subsample(fit.posterior, int(opt_cfg.get("n_draws", 200)))
     # 正規化: 目的関数は「現状の広告貢献合計」、制約は「現状の出稿合計」で割り、どちらも O(1) にする。
@@ -60,7 +116,12 @@ def optimize_budget(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: di
         return -total(m) / contrib_scale
 
     # 初期値: 予算に合わせて一律倍率 → bounds 内にクリップ
-    x0 = np.clip(np.full(C, budget / cur_spend.sum()), lb, ub)
+    free = ub > lb + 1e-12
+    x0 = lb.copy()
+    if free.any():  # 固定のチャネルを除いた残りの予算を、動かすチャネルに一律の倍率で配る
+        rest = budget - (lb[~free] * cur_spend[~free]).sum()
+        base = cur_spend[free].sum()
+        x0[free] = np.clip(np.full(free.sum(), rest / base if base > 0 else 1.0), lb[free], ub[free])
     contrib_scale = max(abs(total(np.ones(C))), 1e-12)
     cons = [{"type": "eq", "fun": lambda m: (m * cur_spend).sum() / spend_scale - budget / spend_scale}]
     res = minimize(obj, x0, method="SLSQP", bounds=list(zip(lb, ub)), constraints=cons,
@@ -87,12 +148,15 @@ def optimize_budget(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: di
         "optimal_activity": np.where([bool(u) for u in md.units], cur_act * m_opt, np.nan),
     })
     table["spend_change_pct"] = (table["multiplier"] - 1) * 100
+    table.insert(1, "status", status)
     return {
         "table": table,
         "period_weeks": weeks,
         "period_start": md.dates.iloc[window[0]],
         "period_end": md.dates.iloc[window[-1]],
         "budget": budget,
+        "current_budget": float(cur_spend.sum()),
+        "additional_budget": additional,
         "current_total_contribution": float(np.median(base_draws.sum(axis=1))),
         "optimal_total_contribution": float(np.median(opt_draws.sum(axis=1))),
         "uplift_mean": float(np.median(uplift)),
@@ -118,13 +182,7 @@ def minimize_spend(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: dic
     cur_spend = md.cost[window].sum(axis=0)  # 金額
     cur_act = md.spend[window].sum(axis=0)  # 出稿量
 
-    lb = np.full(C, float(opt_cfg.get("lower_bound", 0.7)))
-    ub = np.full(C, float(opt_cfg.get("upper_bound", 1.3)))
-    for i, n in enumerate(names):
-        b = (opt_cfg.get("channel_bounds") or {}).get(n, {})
-        lb[i] = b.get("lower", lb[i])
-        ub[i] = b.get("upper", ub[i])
-    ub[cur_spend == 0] = lb[cur_spend == 0] = 1.0
+    lb, ub, status = channel_bounds(names, cur_spend, {k: v for k, v in opt_cfg.items() if k != "additional_budget"})
 
     params = subsample(fit.posterior, int(opt_cfg.get("n_draws", 200)))
     spend_scale = max(cur_spend.sum(), 1.0)
@@ -179,6 +237,7 @@ def minimize_spend(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: dic
         "optimal_activity": np.where([bool(u) for u in md.units], cur_act * m_opt, np.nan),
     })
     table["spend_change_pct"] = (table["multiplier"] - 1) * 100
+    table.insert(1, "status", status)
     cur_total, new_total = float(cur_spend.sum()), float((cur_spend * m_opt).sum())
     return {
         "table": table,

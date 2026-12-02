@@ -1178,3 +1178,69 @@ def test_fingerprint_detects_setting_change(tmp_path):
     assert main(args) == 0
     path.write_text(path.read_text().replace("adstock: delayed", "adstock: geometric"))
     assert main(args) == 1
+
+
+def test_budget_allocation_options(tmp_path):
+    """追加予算の配分（媒体の選択・金額固定・現状のまま）と、倍率／金額の上下限。"""
+    from types import SimpleNamespace
+
+    from mmm.colab import build_optimization, parse_amount
+    from mmm.optimize import channel_bounds, optimize_budget
+
+    assert parse_amount("5000万") == 5e7 and parse_amount("1.2億") == 1.2e8 and parse_amount("30,000,000") == 3e7
+    o = build_optimization(method="追加予算を配分する", additional_budget="1000", allocate_to="search, social",
+                           fixed="tv=現状", bounds="search=~2.0, social=1000~5000", upper=1.5)
+    assert o["additional_budget"] == 1000 and o["allocate_to"] == ["search", "social"]
+    assert o["fixed"] == {"tv": "current"}
+    assert o["channel_bounds"] == {"search": {"upper": 2.0}, "social": {"lower_amount": 1000.0, "upper_amount": 5000.0}}
+    with pytest.raises(ValueError, match="追加予算"):
+        build_optimization(method="追加予算を配分する", additional_budget="")
+
+    cfg = load_config(_write_cfg(tmp_path))
+    df = pd.read_csv(tmp_path / "d.csv")
+    md = build_model_data(validate_dataframe(df, cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    fit = mmm.fit()
+    window = slice(len(md.y) - 26, len(md.y))
+    cur = md.cost[window].sum(axis=0)
+    add = float(cur.sum() * 0.1)
+    res = optimize_budget(md, mmm, SimpleNamespace(posterior=fit.posterior),
+                          {"period_weeks": 26, "n_draws": 50, "additional_budget": add,
+                           "allocate_to": ["search", "social"], "upper_bound": 2.0})
+    t = res["table"].set_index("channel")
+    assert res["budget"] == pytest.approx(cur.sum() + add)
+    assert t["optimal_spend"].sum() == pytest.approx(cur.sum() + add, rel=1e-4)
+    assert t.loc["tv", "status"] == "現状のまま" and t.loc["tv", "optimal_spend"] == pytest.approx(cur[0])
+    assert (t.loc[["search", "social"], "multiplier"] >= 1 - 1e-6).all()  # 追加予算は減らさない
+    # 金額固定 + 金額の上下限（総予算は固定）
+    fixed_amt = float(cur[0] * 0.8)
+    res2 = optimize_budget(md, mmm, SimpleNamespace(posterior=fit.posterior),
+                           {"period_weeks": 26, "n_draws": 50, "fixed": {"tv": fixed_amt},
+                            "channel_bounds": {"social": {"upper_amount": float(cur[2] * 1.1)}}})
+    t2 = res2["table"].set_index("channel")
+    assert t2.loc["tv", "optimal_spend"] == pytest.approx(fixed_amt) and t2.loc["tv", "status"] == "金額を固定"
+    assert t2.loc["social", "optimal_spend"] <= cur[2] * 1.1 + 1e-6
+    assert t2["optimal_spend"].sum() == pytest.approx(cur.sum(), rel=1e-4)
+    with pytest.raises(ValueError, match="チャネル名"):
+        channel_bounds(md.channel_names, cur, {"fixed": {"no_such": "current"}})
+    with pytest.raises(ValueError, match="範囲"):  # 動かす媒体の上限では追加予算を使い切れない
+        optimize_budget(md, mmm, SimpleNamespace(posterior=fit.posterior),
+                        {"period_weeks": 26, "n_draws": 20, "additional_budget": float(cur.sum() * 5),
+                         "allocate_to": ["search"], "upper_bound": 1.3})
+
+
+def test_optimize_command(tmp_path):
+    from mmm.__main__ import main
+    from mmm.pipeline import run
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    (tmp_path / "opt.yaml").write_text(
+        "optimization: {period_weeks: 26, n_draws: 30, additional_budget: 500, allocate_to: [search, social]}\n",
+        encoding="utf-8")
+    assert main(["optimize", "--config", str(path), "--opt-file", str(tmp_path / "opt.yaml")]) == 0
+    t = pd.read_csv(cfg.output_dir / "budget_allocation.csv")
+    assert set(t["status"]) >= {"最適化", "現状のまま"}
+    html_txt = (cfg.output_dir / "budget_allocation.html").read_text(encoding="utf-8")
+    assert "追加予算の配分" in html_txt and "追加予算の効率" in html_txt or "追加予算の配分" in html_txt

@@ -55,6 +55,12 @@ def main(argv=None) -> int:
     p_pe.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
     p_pe.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
 
+    p_op = sub.add_parser("optimize", help="保存済みの推定結果で予算配分を最適化（再推定なし）")
+    p_op.add_argument("--config", default="mmm_config.yaml")
+    p_op.add_argument("--opt-file", help="optimization の設定を書いた YAML（config の optimization を上書き）")
+    p_op.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
+    p_op.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
+
     p_s = sub.add_parser("sample-data", help="動作確認用の合成データを生成")
     p_s.add_argument("--out", default="data/sample_mmm.csv")
     p_s.add_argument("--weeks", type=int, default=156)
@@ -88,6 +94,8 @@ def main(argv=None) -> int:
         return _forecast(cfg, args)
     if args.cmd == "plan-effects":
         return _plan_effects(cfg, args)
+    if args.cmd == "optimize":
+        return _optimize(cfg, args)
 
     from .pipeline import run
 
@@ -239,6 +247,53 @@ def _plan_effects(cfg, args) -> int:
         rep_path = cfg.output_dir / f"plan_effects_{args.channel}.html"
         build_plan_report(rep_path, cfg=cfg, res=res)
         print(f"レポート: {rep_path}")
+    return 0
+
+
+def _optimize(cfg, args) -> int:
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import yaml
+
+    from .analysis import set_interval
+    from .data import build_model_data, check_fingerprint, load_dataframe
+    from .model import BayesianMMM
+    from .optimize import optimize_budget
+    from .optimize_report import build_optimize_report
+    from .scenario import load_posterior
+
+    set_interval(cfg.interval)
+    opt_cfg = dict(cfg.optimization)
+    if args.opt_file:
+        with open(args.opt_file, encoding="utf-8") as f:
+            loaded = yaml.safe_load(f) or {}
+        opt_cfg.update(loaded.get("optimization", loaded))
+    post_path = Path(args.posterior) if args.posterior else cfg.output_dir / "posterior.nc"
+    if not post_path.exists():
+        print(f"{post_path} がありません。先に `python -m mmm run` で推定してください")
+        return 1
+    md = build_model_data(load_dataframe(cfg), cfg)
+    posterior = load_posterior(post_path)
+    msg = check_fingerprint(md, post_path.parent, cfg)
+    if msg:
+        print("❌ " + msg)
+        return 1
+    try:
+        res = optimize_budget(md, BayesianMMM(cfg, md), SimpleNamespace(posterior=posterior), opt_cfg)
+    except ValueError as e:
+        print(f"❌ {e}")
+        return 1
+    out = cfg.output_dir
+    res["table"].to_csv(out / "budget_allocation.csv", index=False, encoding="utf-8-sig")
+    build_optimize_report(out / "budget_allocation.html", cfg=cfg, res=res, opt_cfg=opt_cfg)
+    add = res.get("additional_budget") or 0
+    print(f"対象期間 {res['period_start']:%Y-%m-%d} 〜 {res['period_end']:%Y-%m-%d}（{res['period_weeks']} 週）")
+    print(f"予算: 現状 {res['current_budget']:,.0f}" + (f" + 追加 {add:,.0f}" if add else "") + f" → {res['budget']:,.0f}")
+    print(f"広告による増分 {cfg.kpi_name}: 現状 {res['current_total_contribution']:,.0f} → 最適化後 "
+          f"{res['current_total_contribution'] + res['uplift_mean']:,.0f}（変化 {res['uplift_mean']:+,.0f}、区間 {res['uplift_lo']:+,.0f}〜"
+          f"{res['uplift_hi']:+,.0f}、プラスの確率 {res['prob_uplift_positive']:.0%}）")
+    print(f"出力: {out / 'budget_allocation.csv'}\nレポート: {out / 'budget_allocation.html'}")
     return 0
 
 
