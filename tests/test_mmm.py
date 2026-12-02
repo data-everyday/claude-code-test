@@ -1244,3 +1244,50 @@ def test_optimize_command(tmp_path):
     assert set(t["status"]) >= {"最適化", "現状のまま"}
     html_txt = (cfg.output_dir / "budget_allocation.html").read_text(encoding="utf-8")
     assert "追加予算の配分" in html_txt and "追加予算の効率" in html_txt or "追加予算の配分" in html_txt
+
+
+def test_target_budget_optimization(tmp_path):
+    """目標 KPI（広告による増分 / KPI 全体）を達成する最小予算。期間を日付で指定。"""
+    from types import SimpleNamespace
+
+    from mmm.__main__ import main
+    from mmm.colab import build_optimization
+    from mmm.optimize import baseline_total, minimize_spend, opt_window
+    from mmm.pipeline import run
+
+    o = build_optimization(method="目標KPIに必要な予算を求める", target="5,000", target_type="KPI全体",
+                           period="2024-01-01~2024-06-30", lower=0.5, upper=3)
+    assert o["mode"] == "target" and o["kpi_target_total"] == 5000 and o["start_date"] == "2024-01-01"
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    df = pd.read_csv(tmp_path / "d.csv")
+    md = build_model_data(validate_dataframe(df, cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    fit = mmm.fit()
+    post = SimpleNamespace(posterior=fit.posterior)
+    a, b = df["date"].iloc[20], df["date"].iloc[45]
+    w = opt_window(md, {"start_date": a, "end_date": b})
+    assert len(w) == 26 and str(pd.Timestamp(md.dates.iloc[w[0]]).date()) == a
+    base = minimize_spend(md, mmm, post, {"start_date": a, "end_date": b, "n_draws": 40, "lower_bound": 0.3,
+                                          "upper_bound": 3.0})
+    cur = base["current_total_contribution"]
+    up = minimize_spend(md, mmm, post, {"start_date": a, "end_date": b, "n_draws": 40, "kpi_target": cur * 1.2,
+                                        "lower_bound": 0.3, "upper_bound": 3.0})
+    assert up["target"] == pytest.approx(cur * 1.2) and up["minimum_budget"] > base["minimum_budget"]
+    assert up["optimal_total_contribution"] >= cur * 1.2 * 0.999
+    bt = baseline_total(md, fit.posterior, w)
+    tot = minimize_spend(md, mmm, post, {"start_date": a, "end_date": b, "n_draws": 40,
+                                         "kpi_target_total": bt + cur * 1.2, "lower_bound": 0.3, "upper_bound": 3.0})
+    assert tot["target"] == pytest.approx(cur * 1.2, rel=0.05) and tot["target_kind"] == "KPI 全体"
+    p80 = minimize_spend(md, mmm, post, {"start_date": a, "end_date": b, "n_draws": 40, "kpi_target": cur * 1.2,
+                                         "lower_bound": 0.3, "upper_bound": 3.0, "target_probability": 0.8})
+    assert p80["minimum_budget"] >= up["minimum_budget"] and p80["prob_target_met"] >= 0.75  # 確実性を上げると予算が増える
+    far = minimize_spend(md, mmm, post, {"start_date": a, "end_date": b, "n_draws": 40, "kpi_target": cur * 100,
+                                         "upper_bound": 1.5})
+    assert not far["feasible"] and far["max_achievable"] < cur * 100
+    (tmp_path / "opt.yaml").write_text(f"optimization: {{mode: target, start_date: '{a}', end_date: '{b}', "
+                                       f"kpi_target: {cur * 1.1}, n_draws: 30, upper_bound: 3.0, lower_bound: 0.3}}\n",
+                                       encoding="utf-8")
+    assert main(["optimize", "--config", str(path), "--opt-file", str(tmp_path / "opt.yaml")]) == 0
+    assert (cfg.output_dir / "budget_target.html").exists() and (cfg.output_dir / "budget_target.csv").exists()

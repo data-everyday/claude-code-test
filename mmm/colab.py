@@ -252,7 +252,7 @@ def build_forecast_plan(*, weeks: int, grp_channel: str = "", grp_column: str = 
 
 
 # Colab ノートブックの版（ノートブック側の版がこれより古いと ① で注意を出す）
-NOTEBOOK_VERSIONS = {"cx5": "2026-12-02a"}
+NOTEBOOK_VERSIONS = {"cx5": "2026-12-02b"}
 
 
 def check_notebook_version(kind: str, version: str) -> str | None:
@@ -319,17 +319,36 @@ def _bound_value(text):
 
 def build_optimization(*, method: str = "総予算を固定して配分し直す", additional_budget="", allocate_to: str = "",
                        fixed: str = "", bounds: str = "", lower: float = 0.7, upper: float = 1.3,
-                       period_weeks: int = 52, total_budget="") -> dict:
+                       period_weeks: int = 52, total_budget="", period: str = "", target="",
+                       target_type: str = "広告による増分", target_probability: float = 0.5) -> dict:
     """Colab フォームの値 → optimization の設定。
 
-    method        : "総予算を固定して配分し直す" / "追加予算を配分する"
+    method        : "総予算を固定して配分し直す" / "追加予算を配分する" / "目標KPIに必要な予算を求める"
+    period        : 対象期間 `開始~終了`（学習データの期間内。空欄 = 直近 period_weeks 週）
+    target        : 目標 KPI（method が目標のとき）。target_type = "広告による増分" / "KPI全体"
     allocate_to   : 動かす媒体（カンマ区切り。空欄 = すべて）
     fixed         : 金額を固定する媒体 `媒体=現状` または `媒体=金額`（カンマ区切り）
     bounds        : 媒体別の上下限 `媒体=下限~上限`（倍率 0.8~1.5 か、金額 5000万~2億。片側だけなら `~2億` / `0.9~`）
     lower / upper : 全媒体共通の倍率の下限・上限（追加予算のときの下限は既定で 1.0 = 減らさない）
     """
     out: dict = {"enabled": True, "period_weeks": int(period_weeks)}
-    if method == "追加予算を配分する":
+    if str(period).strip():
+        parts = [p.strip() for p in str(period).replace("〜", "~").split("~")]
+        if len(parts) != 2:
+            raise ValueError(f"対象期間は「開始~終了」で入力してください（入力: {period}）")
+        if parts[0]:
+            out["start_date"] = parts[0]
+        if parts[1]:
+            out["end_date"] = parts[1]
+    if method == "目標KPIに必要な予算を求める":
+        tv_ = parse_amount(target) if str(target).strip() else 0.0
+        if tv_ <= 0:
+            raise ValueError("目標の KPI を入力してください（例: 5000）")
+        out["mode"] = "target"
+        out["target_probability"] = float(target_probability)
+        out["kpi_target_total" if target_type == "KPI全体" else "kpi_target"] = tv_
+        out["lower_bound"] = float(lower)
+    elif method == "追加予算を配分する":
         add = parse_amount(additional_budget) if str(additional_budget).strip() else 0.0
         if add <= 0:
             raise ValueError("追加予算（円）を入力してください（例: 5000万）")

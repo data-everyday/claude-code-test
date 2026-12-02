@@ -27,6 +27,34 @@ from .model import BayesianMMM, FitResult
 log = logging.getLogger(__name__)
 
 
+def opt_window(md: ModelData, opt_cfg: dict) -> np.ndarray:
+    """最適化の対象期間（週の番号）。start_date / end_date があればその範囲（データの期間内）、
+    なければ直近 period_weeks 週。"""
+    T = len(md.y)
+    a, b = opt_cfg.get("start_date"), opt_cfg.get("end_date")
+    if a or b:
+        d = pd.to_datetime(md.dates).reset_index(drop=True)
+        m = np.ones(T, dtype=bool)
+        if a:
+            m &= (d >= pd.Timestamp(a)).to_numpy()
+        if b:
+            m &= (d <= pd.Timestamp(b)).to_numpy()
+        idx = np.flatnonzero(m)
+        if not len(idx):
+            raise ValueError(f"最適化の対象期間（{a or '最初'}〜{b or '最後'}）に、学習データの週がありません"
+                             f"（データは {d.min():%Y-%m-%d}〜{d.max():%Y-%m-%d}）")
+        return np.arange(idx[0], idx[-1] + 1)
+    weeks = min(int(opt_cfg.get("period_weeks") or T), T)
+    return np.arange(T - weeks, T)
+
+
+def baseline_total(md: ModelData, posterior: dict, window: np.ndarray, n_draws: int = 400) -> float:
+    """対象期間の広告以外の部分（ベースライン = 予測 − 広告の貢献）の合計（中央値）。"""
+    p = subsample(posterior, n_draws)
+    base = (p["mu"][:, window] - p["channel_contribution"][:, window, :].sum(axis=2)).sum(axis=1) * md.y_scale
+    return float(np.median(base))
+
+
 def channel_bounds(names: list[str], cur_spend: np.ndarray, opt_cfg: dict) -> tuple[np.ndarray, np.ndarray, list[str]]:
     """チャネルごとの倍率の下限・上限と、各チャネルの扱い（"最適化" / "現状のまま" / "金額を固定"）。"""
     C = len(names)
@@ -79,8 +107,8 @@ def channel_bounds(names: list[str], cur_spend: np.ndarray, opt_cfg: dict) -> tu
 
 def optimize_budget(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: dict) -> dict:
     T = len(md.y)
-    weeks = min(int(opt_cfg.get("period_weeks") or T), T)
-    window = np.arange(T - weeks, T)
+    window = opt_window(md, opt_cfg)
+    weeks = len(window)
     names = md.channel_names
     C = len(names)
 
@@ -174,8 +202,8 @@ def minimize_spend(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: dic
     対象期間・週次パターンの維持・チャネル別上下限は optimize_budget と同じ。
     """
     T = len(md.y)
-    weeks = min(int(opt_cfg.get("period_weeks") or T), T)
-    window = np.arange(T - weeks, T)
+    window = opt_window(md, opt_cfg)
+    weeks = len(window)
     names = md.channel_names
     C = len(names)
     # 倍率はモデルへの入力（GRP など）にかけ、予算は金額で扱う（1 単位あたりの費用は一定と仮定）
@@ -187,19 +215,39 @@ def minimize_spend(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: dic
     params = subsample(fit.posterior, int(opt_cfg.get("n_draws", 200)))
     spend_scale = max(cur_spend.sum(), 1.0)
 
-    def total(m):
-        # 実績を超える出稿では一部のサンプルが極端になりうるので、総貢献の中央値を使う
-        return float(np.median(contribution_given_multipliers(md, mmm, params, m, window).sum(axis=1)))
+    # 目標を達成する確率（既定 0.5 = 中央値で目標を満たす）。0.8 なら、80% のサンプルで目標以上になる予算を求める
+    prob = float(opt_cfg.get("target_probability", 0.5))
+    if not 0.05 <= prob <= 0.95:
+        raise ValueError("target_probability（達成確率）は 0.05〜0.95 で指定してください")
 
-    base_total = total(np.ones(C))
+    def total(m, q=None):
+        # 実績を超える出稿では一部のサンプルが極端になりうるので、平均ではなく分位点（既定は中央値）を使う
+        tot = contribution_given_multipliers(md, mmm, params, m, window).sum(axis=1)
+        return float(np.quantile(tot, 1 - prob if q is None else q))
+
+    base_total = total(np.ones(C), 0.5)
     contrib_scale = max(abs(base_total), 1e-12)
-    ratio = float(opt_cfg.get("kpi_target_ratio", 1.0))
-    target = base_total * ratio
+    # 目標: kpi_target（広告による増分の絶対値）／ kpi_target_total（KPI 全体 = ベースライン込み）／
+    #       kpi_target_ratio（現状の広告による増分の何倍か。既定 1.0）
+    base_kpi = baseline_total(md, fit.posterior, window)
+    if opt_cfg.get("kpi_target_total"):
+        target = float(opt_cfg["kpi_target_total"]) - base_kpi
+        target_kind = "KPI 全体"
+        if target <= 0:
+            raise ValueError(f"目標の KPI 全体 {float(opt_cfg['kpi_target_total']):,.0f} は、広告以外の部分（ベースライン）"
+                             f"だけで達成できる見込みです（ベースライン {base_kpi:,.0f}）")
+    elif opt_cfg.get("kpi_target"):
+        target = float(opt_cfg["kpi_target"])
+        target_kind = "広告による増分"
+    else:
+        target = base_total * float(opt_cfg.get("kpi_target_ratio", 1.0))
+        target_kind = "現状比"
+    ratio = target / base_total if base_total else np.nan
 
     feasible = total(ub) >= target - 1e-9 * contrib_scale
     if not feasible:
-        log.warning("上限まで出稿しても目標の KPI（現状の %.0f%%）に届きません。上限まで出稿した結果を返します",
-                    ratio * 100)
+        log.warning("上限まで出稿しても目標の KPI（広告による増分 %.0f）に届きません（上限での見込み %.0f）。"
+                    "上限まで出稿した結果を返します", target, total(ub))
         m_opt, success = ub.copy(), False
     elif total(lb) >= target:
         m_opt, success = lb.copy(), True  # 下限まで減らしても目標を満たす
@@ -245,6 +293,10 @@ def minimize_spend(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: dic
         "period_start": md.dates.iloc[window[0]],
         "period_end": md.dates.iloc[window[-1]],
         "target_ratio": ratio,
+        "target": float(target),
+        "target_kind": target_kind,
+        "baseline_total": base_kpi,
+        "max_achievable": float(total(ub)),
         "current_budget": cur_total,
         "minimum_budget": new_total,
         "saving": cur_total - new_total,
@@ -255,6 +307,8 @@ def minimize_spend(md: ModelData, mmm: BayesianMMM, fit: FitResult, opt_cfg: dic
         "kpi_change_lo": float(np.quantile(diff, lo_q)),
         "kpi_change_hi": float(np.quantile(diff, hi_q)),
         "prob_kpi_not_lower": float((opt_draws.sum(axis=1) >= base_draws.sum(axis=1) * ratio).mean()),
+        "prob_target_met": float((opt_draws.sum(axis=1) >= target).mean()),
+        "target_probability": prob,
         "feasible": bool(feasible),
         "success": bool(success),
     }

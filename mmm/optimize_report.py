@@ -91,3 +91,72 @@ def build_optimize_report(path, *, cfg, res: dict, opt_cfg: dict) -> None:
 </main></body></html>"""
     with open(path, "w", encoding="utf-8") as f:
         f.write(page)
+
+
+def build_target_report(path, *, cfg, res: dict, opt_cfg: dict) -> None:
+    """目標 KPI を達成する最小予算（minimize_spend の結果）のレポート。"""
+    K = html.escape(cfg.kpi_name)
+    U = html.escape(cfg.kpi_unit)
+    IL = interval_label()
+    t = res["table"].copy()
+    got = res["optimal_total_contribution"]  # 目標の制約をかけている値（サンプルごとの合計の中央値）
+    need = res["minimum_budget"]
+    diff_b = need - res["current_budget"]
+    if res["target_kind"] == "KPI 全体":
+        tgt_txt = (f"KPI 全体 {float(opt_cfg['kpi_target_total']):,.0f}{U}"
+                   f"（広告以外 {res['baseline_total']:,.0f}{U} ＋ 広告による増分 {res['target']:,.0f}{U}）")
+    else:
+        tgt_txt = f"広告による増分 {res['target']:,.0f}{U}"
+    boxes = [
+        ("対象期間", f"{res['period_weeks']} 週", f"{res['period_start']:%Y-%m-%d} 〜 {res['period_end']:%Y-%m-%d}"),
+        ("目標", f"{res['target']:,.0f}{U}", tgt_txt),
+        (("必要な予算" if res["feasible"] else "上限まで出稿した場合の予算")
+         + (f"（達成確率 {res.get('target_probability', 0.5):.0%}）" if res.get("target_probability", 0.5) != 0.5 else ""),
+         jp_num(need), f"現状 {jp_num(res['current_budget'])}（差 {'+' if diff_b >= 0 else '−'}{jp_num(abs(diff_b))}）"),
+        (f"見込みの広告による増分{K}", f"{got:,.0f}{U}",
+         f"現状 {res['current_total_contribution']:,.0f}{U}／目標を達成する確率 {res['prob_target_met']:.0%}"),
+    ]
+    kpi_html = '<div class="kpis">' + "".join(
+        f'<div class="kpi"><span>{a}</span><b>{b}</b><span>{c}</span></div>' for a, b, c in boxes) + "</div>"
+    warn = ""
+    if not res["feasible"]:
+        pr = res.get("target_probability", 0.5)
+        warn = (f'<div class="warn">⚠ 上限まで出稿しても目標に届きません（上限で{"見込める" if pr == 0.5 else f"{pr:.0%} の確率で取れる"}量 '
+                f'{res["max_achievable"]:,.0f}{U}）。'
+                '表は上限まで出稿した場合です。媒体の上限を上げるか、目標・期間を見直してください。</div>')
+    has_act = t["unit"].astype(bool).any()
+    view = pd.DataFrame({
+        "媒体": t["channel"], "扱い": t["status"],
+        "現状の金額": t["current_spend"], "必要な金額": t["optimal_spend"],
+        "増減額": t["optimal_spend"] - t["current_spend"],
+        "変化率": [f"{v:+.1f}%" for v in t["spend_change_pct"]],
+        "下限（金額）": t["lower_bound"] * t["current_spend"], "上限（金額）": t["upper_bound"] * t["current_spend"],
+        f"増分{K}（現状）": t["current_contribution"], f"増分{K}（必要な金額のとき）": t["optimal_contribution"],
+    })
+    if has_act:
+        view.insert(4, "出稿量（現状 → 必要な量）",
+                    [f"{a:,.0f} → {b:,.0f} {u}" if u else "—"
+                     for a, b, u in zip(t["current_activity"], t["optimal_activity"], t["unit"])])
+    fmt = {c: "{:,.0f}" for c in ["現状の金額", "必要な金額", "下限（金額）", "上限（金額）",
+                                   f"増分{K}（現状）", f"増分{K}（必要な金額のとき）"]}
+    fmt["増減額"] = "{:+,.0f}"
+    page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Budget for Target</title><style>{CSS}</style></head><body><main>
+<h1>目標{K}に必要な出稿</h1>
+<p class="muted">生成日時 {datetime.now():%Y-%m-%d %H:%M}。対象期間の各媒体の週次の出稿パターンを保ったまま、媒体ごとの金額（倍率）を変えて、
+目標の{K}を達成する<b>最小の総予算と、その配分</b>を求めています（期間の外へ持ち越す効果は含みません）。
+達成確率 {res.get('target_probability', 0.5):.0%}：推定のサンプルのうち、この割合で目標以上になる予算です（50% = 見込み（中央値）で目標に届く予算）。
+目標を「KPI 全体」で指定した場合は、広告以外の部分（ベースライン：トレンド・季節性・イベント・コントロール変数など）を
+推定値で差し引いた残りを、広告で取る目標としています。</p>
+{kpi_html}
+{warn}
+<h2>媒体別の必要な金額</h2>
+{fig_opt(t.assign(optimal_spend=t["optimal_spend"]))}
+<div class="scroll">{_table(view, fmt)}</div>
+<p class="muted">目標を達成する確率 = 推定のサンプルのうち、この配分で広告による増分が目標以上になる割合（{IL}区間の広告による増分の変化
+{res['kpi_change_lo']:+,.0f}〜{res['kpi_change_hi']:+,.0f}{U}）。確実性を上げたい場合は、目標を高めに置いてください。
+扱い：最適化 = 上下限の範囲で金額を動かした媒体／現状のまま／金額を固定。GRP で推定した媒体は 1 GRP あたりの費用を一定として換算。</p>
+</main></body></html>"""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)

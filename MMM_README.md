@@ -274,6 +274,16 @@ optimization:
     search: {upper: 1.3}
     social: {upper_amount: 500000000}
 ```
+目標 KPI を達成する最小予算（`budget_target.csv` / `.html`）:
+```yaml
+optimization:
+  mode: target
+  start_date: 2026-05-18          # 対象期間（学習データの期間内。省略時は直近 period_weeks 週）
+  end_date: 2026-10-26
+  kpi_target: 6000                # 広告による増分の目標（KPI 全体で指定するなら kpi_target_total）
+  target_probability: 0.5         # 達成確率（0.8 = 8 割の確率で目標に届く予算）
+  upper_bound: 2.0                # 媒体選択・金額固定・上下限は配分の最適化と同じ
+```
 Colab は「（任意）予算配分の最適化」のセル（金額は `5000万`、`1.2億` のように入力可）。
 
 ## 学習期間

@@ -259,8 +259,8 @@ def _optimize(cfg, args) -> int:
     from .analysis import set_interval
     from .data import build_model_data, check_fingerprint, load_dataframe
     from .model import BayesianMMM
-    from .optimize import optimize_budget
-    from .optimize_report import build_optimize_report
+    from .optimize import minimize_spend, optimize_budget
+    from .optimize_report import build_optimize_report, build_target_report
     from .scenario import load_posterior
 
     set_interval(cfg.interval)
@@ -279,6 +279,32 @@ def _optimize(cfg, args) -> int:
     if msg:
         print("❌ " + msg)
         return 1
+    if opt_cfg.get("mode") == "target":  # 目標 KPI を達成する最小予算
+        try:
+            res = minimize_spend(md, BayesianMMM(cfg, md), SimpleNamespace(posterior=posterior), opt_cfg)
+        except ValueError as e:
+            print(f"❌ {e}")
+            return 1
+        out = cfg.output_dir
+        res["table"].to_csv(out / "budget_target.csv", index=False, encoding="utf-8-sig")
+        build_target_report(out / "budget_target.html", cfg=cfg, res=res, opt_cfg=opt_cfg)
+        K = cfg.kpi_name
+        print(f"対象期間 {res['period_start']:%Y-%m-%d} 〜 {res['period_end']:%Y-%m-%d}（{res['period_weeks']} 週）")
+        if res["target_kind"] == "KPI 全体":
+            print(f"目標 {K}（KPI 全体）{float(opt_cfg['kpi_target_total']):,.0f} = 広告以外（ベースライン）"
+                  f"{res['baseline_total']:,.0f} ＋ 広告による増分 {res['target']:,.0f}")
+        else:
+            print(f"目標 広告による増分 {K} {res['target']:,.0f}（現状 {res['current_total_contribution']:,.0f}）")
+        if not res["feasible"]:
+            pr = res.get("target_probability", 0.5)
+            print(f"⚠ 上限まで出稿しても届きません（上限で{'見込める' if pr == 0.5 else f'{pr:.0%} の確率で取れる'}量 "
+                  f"{res['max_achievable']:,.0f}）。上限を上げるか、目標・期間・達成確率を見直してください")
+        print(f"必要な予算: {res['minimum_budget']:,.0f}（現状 {res['current_budget']:,.0f}、差 "
+              f"{res['minimum_budget'] - res['current_budget']:+,.0f}）")
+        print(f"見込みの広告による増分: {res['optimal_total_contribution']:,.0f}"
+              f"（目標を達成する確率 {res['prob_target_met']:.0%}）")
+        print(f"出力: {out / 'budget_target.csv'}\nレポート: {out / 'budget_target.html'}")
+        return 0
     try:
         res = optimize_budget(md, BayesianMMM(cfg, md), SimpleNamespace(posterior=posterior), opt_cfg)
     except ValueError as e:

@@ -503,6 +503,69 @@ def _mark_kpi(ax, x: float, y: float, color: str, ch: str) -> None:
                 va="top", fontsize=8, color=color, fontweight="bold", bbox=box, zorder=6)
 
 
+def fig_roi_curves(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], zones: pd.DataFrame) -> str:
+    """横軸 = 週次の出稿量（GRP のチャネルは GRP）、縦軸 = ROI（増分 KPI ÷ 金額、広告費 M あたり）。
+    飽和曲線と同じ曲線から計算。S 字では、ROI は ROI最大（青）を頂点とする山なりの曲線になり、
+    限界ROI最大（緑）と推奨範囲の上限（オレンジ）は同じ高さに並ぶ。限界 ROI（点線）は青の点で ROI と交わる。"""
+    mult, _, en = roi_scale()
+    n = len(chans)
+    cols = min(n, 3)
+    rows = int(np.ceil(n / cols))
+    fig, axes = plt.subplots(rows, cols, figsize=(4.2 * cols, 3.2 * rows), squeeze=False)
+    lab = {"roi": False, "m": False, "g": False, "b": False, "o": False}
+    for i, ch in enumerate(chans):
+        ax = axes[i // cols][i % cols]
+        color = PALETTE[i % len(PALETTE)]
+        z = zones[zones["channel"] == ch].iloc[0]
+        pmax = float(points.loc[points["channel"] == ch, "spend"].max())
+        right = pmax * 1.3
+        far = z.get("roi_back", np.nan) if z["s_shape"] else np.nan
+        if np.isfinite(far):
+            right = max(right, min(float(far) * 1.15, pmax * 3))
+        c = curve[(curve["channel"] == ch) & (curve["effective_spend"] > 0) & (curve["effective_spend"] <= right)]
+        x = c["effective_spend"].to_numpy()
+        y = c["contribution_mean"].to_numpy()
+        cpu = _CPU.get(ch)
+        cpu = float(cpu) if cpu is not None and np.isfinite(cpu) else 1.0
+        roi = y / (x * cpu) * mult
+        mroi = np.gradient(y, x) / cpu * mult
+        ax.plot(x, roi, color=color, lw=2.0, label="ROI (KPI / spend)" if not lab["roi"] else None)
+        lab["roi"] = True
+        ax.plot(x, mroi, color="#8a93a3", lw=1.0, ls=":", label="marginal ROI" if not lab["m"] else None)
+        lab["m"] = True
+        top = float(np.nanmax(roi)) if len(roi) else 1.0
+        ax.set_ylim(0, top * 1.35)
+        if z["s_shape"]:
+            # ラベルの位置: 緑 = 左、青 = 中央（上下に少し離す）、オレンジ = 右（近い点どうしで重ならないように）
+            for key, col_, tag, lk, (dxa, dya, ha) , (dxb, dyb, hb) in (
+                    ("inflection", MROI_COLOR, "max marginal ROI", "g", (-6, 8, "right"), (-6, -9, "right")),
+                    ("max_roi", MAXROI_COLOR, "max ROI", "b", (0, 16, "center"), (0, -18, "center")),
+                    ("roi_back", ROIBACK_COLOR, "ROI back to the green point's level", "o", (6, 8, "left"),
+                     (6, -9, "left"))):
+                xv = z.get(key, np.nan)
+                if np.isfinite(xv) and x.min() <= xv <= right:
+                    rv = float(np.interp(xv, x, roi))
+                    ax.axvline(xv, color=col_, ls="--", lw=0.9, zorder=1)
+                    ax.scatter([xv], [rv], s=46, color=col_, zorder=5, label=tag if not lab[lk] else None)
+                    lab[lk] = True
+                    ax.annotate(f"ROI={rv:,.2f}", (xv, rv), xytext=(dxa, dya), textcoords="offset points", ha=ha,
+                                va="bottom", fontsize=7.5, color="#1d2330", fontweight="bold",
+                                bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85), zorder=6)
+                    ax.annotate(_x_num(xv, ch), (xv, rv), xytext=(dxb, dyb), textcoords="offset points", ha=hb,
+                                va="top", fontsize=7.5, color=col_, fontweight="bold",
+                                bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85), zorder=6)
+        ax.set_title(f"{ch}  (S-shape)" if z["s_shape"] else ch, fontsize=10)
+        ax.set_xlabel(f"weekly {xunit(ch)}", fontsize=8)
+        ax.set_ylabel(f"ROI (KPI per {en} spend)" if mult != 1 else "ROI (KPI / spend)", fontsize=8)
+        ax.tick_params(labelsize=7)
+        ax.spines[["top", "right"]].set_visible(False)
+    for j in range(n, rows * cols):
+        axes[j // cols][j % cols].axis("off")
+    fig.tight_layout(rect=(0, 0.14 / max(rows, 1) ** 0.5, 1, 1))
+    fig.legend(loc="lower center", fontsize=8, frameon=False, bbox_to_anchor=(0.5, 0.0), ncol=3)
+    return _img(fig)
+
+
 def fig_efficiency_zones(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str],
                          zones: pd.DataFrame, mode: str = "zones") -> str:
     """信頼区間を描かないシンプルな週次飽和曲線。横軸 = その週の出稿額、縦軸 = 持ち越し込みの貢献。
@@ -1119,7 +1182,16 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                 'それ以外は金額）です。'
                 '線の位置はグラフに描いた曲線（推定の中央値）から計算しています。毎週同じ額を出稿し続ける前提の値です。</p>'
                 + fig_efficiency_zones(weekly_curve, weekly_points, channels, zones, mode="points")
-                + f'<div class="scroll">{_table(pv)}</div>')
+                + f'<div class="scroll">{_table(pv)}</div>'
+                + f'<h3>出稿量と ROI の関係（上の飽和曲線から計算）</h3><p class="muted">横軸 = 週次の出稿量（GRP のチャネルは GRP）、'
+                f'縦軸 = ROI（増分{K} ÷ 広告費。広告費 {roi_scale()[1]} あたり）。毎週その量を出稿し続けたときの値です。'
+                'S 字の媒体では、ROI は<b>青の点（ROI最大）を頂点とする山なりの曲線</b>になります。'
+                '<b>緑の点（限界ROI最大）とオレンジの点（推奨範囲の上限）は同じ高さ</b>（オレンジは「ROI が緑の点の水準まで戻る点」）で、'
+                'その間（推奨範囲）では ROI が緑の点の水準以上に保たれます。'
+                '点線は限界 ROI（あと少し増やしたときの、追加分の ROI）で、青の点で ROI の曲線と交わります'
+                '（それより右では追加分の効率が平均を下回るので、ROI は下がり始めます）。'
+                '各点の左上は ROI の値、右下はその点の週次出稿量です。C 字の媒体は、出稿 0 に近いほど ROI が高い右下がりの曲線になります。</p>'
+                + fig_roi_curves(weekly_curve, weekly_points, channels, zones))
         weekly_app_html += ('<h2>週次の飽和曲線と実績（横軸＝adstock 後の出稿額）</h2><p class="muted">横軸 = その週に効いている出稿額'
                        '（adstock 適用後。過去の出稿の持ち越しを含み、単位は出稿額と同じ）、縦軸 = その週の貢献。'
                        f'線は推定した飽和曲線（帯は {IL} 区間）、〇は実績の各週。〇が曲線の平らな部分に多いほど、'
