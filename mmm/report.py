@@ -553,9 +553,6 @@ def fig_roi_curves(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], 
                     ax.axvline(xv, color=col_, ls="--", lw=0.9, zorder=1)
                     ax.scatter([xv], [rv], s=46, color=col_, zorder=5, label=tag if not lab[lk] else None)
                     lab[lk] = True
-                    ax.annotate(f"ROI={rv:,.2f}", (xv, rv), xytext=(dxa, dya), textcoords="offset points", ha=ha,
-                                va="bottom", fontsize=7.5, color="#1d2330", fontweight="bold",
-                                bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85), zorder=6)
                     ax.annotate(_x_num(xv, ch), (xv, rv), xytext=(dxb, dyb), textcoords="offset points", ha=hb,
                                 va="top", fontsize=7.5, color=col_, fontweight="bold",
                                 bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85), zorder=6)
@@ -1215,7 +1212,7 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                 'その間（推奨範囲）では ROI が緑の点の水準以上に保たれます。'
                 '点線は限界 ROI（あと少し増やしたときの、追加分の ROI）で、青の点で ROI の曲線と交わります'
                 '（それより右では追加分の効率が平均を下回るので、ROI は下がり始めます）。'
-                '各点の左上は ROI の値、右下はその点の週次出稿量です。C 字の媒体は、出稿 0 に近いほど ROI が高い右下がりの曲線になります。</p>'
+                '各点の下の数字は、その点の週次出稿量です。C 字の媒体は、出稿 0 に近いほど ROI が高い右下がりの曲線になります。</p>'
                 + fig_roi_curves(weekly_curve, weekly_points, channels, zones)
                 + f'<h3>飽和曲線と ROI の推移（重ね合わせ）</h3><p class="muted">上の飽和曲線（実線、左の縦軸 = 1 週あたりの増分{K}）の'
                 f'背景に、ROI の推移を点線（右の縦軸 = 広告費 {roi_scale()[1]} あたりの増分{K}）で重ねています。'
@@ -1224,7 +1221,7 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                 + fig_efficiency_zones(weekly_curve, weekly_points, channels, zones, mode="points", overlay_roi=True)
                 + f'<h3>ROI の推移（最適点のみ）</h3><p class="muted">ROI の推移だけを点線で描き、ROI が最大になる点（青）を示しています。'
                 f'縦軸 = 広告費 {roi_scale()[1]} あたりの増分{K}、横軸 = 週次の出稿量（GRP のチャネルは GRP）。'
-                '各点の上は ROI の値、下はその点の週次出稿量です。</p>'
+                '点の下の数字は、その点の週次出稿量です。</p>'
                 + fig_roi_curves(weekly_curve, weekly_points, channels, zones, dotted=True, marginal=False,
                                  marks=("max_roi",))
                 + '<h3>ROI の推移（限界ROI最大・ROI最大・推奨範囲の上限）</h3><p class="muted">同じ ROI の点線に、緑（限界ROI最大）・'
