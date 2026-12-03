@@ -503,10 +503,13 @@ def _mark_kpi(ax, x: float, y: float, color: str, ch: str) -> None:
                 va="top", fontsize=8, color=color, fontweight="bold", bbox=box, zorder=6)
 
 
-def fig_roi_curves(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], zones: pd.DataFrame) -> str:
+def fig_roi_curves(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], zones: pd.DataFrame,
+                   dotted: bool = False, marginal: bool = True,
+                   marks: tuple = ("inflection", "max_roi", "roi_back")) -> str:
     """横軸 = 週次の出稿量（GRP のチャネルは GRP）、縦軸 = ROI（増分 KPI ÷ 金額、広告費 M あたり）。
     飽和曲線と同じ曲線から計算。S 字では、ROI は ROI最大（青）を頂点とする山なりの曲線になり、
-    限界ROI最大（緑）と推奨範囲の上限（オレンジ）は同じ高さに並ぶ。限界 ROI（点線）は青の点で ROI と交わる。"""
+    限界ROI最大（緑）と推奨範囲の上限（オレンジ）は同じ高さに並ぶ。限界 ROI（点線）は青の点で ROI と交わる。
+    dotted: ROI を点線で描く／marginal: 限界 ROI の線も描く／marks: 描く点（inflection = 緑、max_roi = 青、roi_back = オレンジ）"""
     mult, _, en = roi_scale()
     n = len(chans)
     cols = min(n, 3)
@@ -529,10 +532,12 @@ def fig_roi_curves(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], 
         cpu = float(cpu) if cpu is not None and np.isfinite(cpu) else 1.0
         roi = y / (x * cpu) * mult
         mroi = np.gradient(y, x) / cpu * mult
-        ax.plot(x, roi, color=color, lw=2.0, label="ROI (KPI / spend)" if not lab["roi"] else None)
+        ax.plot(x, roi, color=color, lw=1.8 if dotted else 2.0, ls=(0, (2, 2)) if dotted else "-",
+                label="ROI (KPI / spend)" if not lab["roi"] else None)
         lab["roi"] = True
-        ax.plot(x, mroi, color="#8a93a3", lw=1.0, ls=":", label="marginal ROI" if not lab["m"] else None)
-        lab["m"] = True
+        if marginal:
+            ax.plot(x, mroi, color="#8a93a3", lw=1.0, ls=":", label="marginal ROI" if not lab["m"] else None)
+            lab["m"] = True
         top = float(np.nanmax(roi)) if len(roi) else 1.0
         ax.set_ylim(0, top * 1.35)
         if z["s_shape"]:
@@ -543,7 +548,7 @@ def fig_roi_curves(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], 
                     ("roi_back", ROIBACK_COLOR, "ROI back to the green point's level", "o", (6, 8, "left"),
                      (6, -9, "left"))):
                 xv = z.get(key, np.nan)
-                if np.isfinite(xv) and x.min() <= xv <= right:
+                if key in marks and np.isfinite(xv) and x.min() <= xv <= right:
                     rv = float(np.interp(xv, x, roi))
                     ax.axvline(xv, color=col_, ls="--", lw=0.9, zorder=1)
                     ax.scatter([xv], [rv], s=46, color=col_, zorder=5, label=tag if not lab[lk] else None)
@@ -1216,7 +1221,16 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                 f'背景に、ROI の推移を点線（右の縦軸 = 広告費 {roi_scale()[1]} あたりの増分{K}）で重ねています。'
                 '飽和曲線が立ち上がる途中で ROI が上がり、青の点（ROI最大）で ROI の点線が頂点になり、その先は飽和曲線が寝ていくにつれて '
                 'ROI が下がっていく関係が一度に見えます。緑・青・オレンジの点と数字は上の飽和曲線と同じです。</p>'
-                + fig_efficiency_zones(weekly_curve, weekly_points, channels, zones, mode="points", overlay_roi=True))
+                + fig_efficiency_zones(weekly_curve, weekly_points, channels, zones, mode="points", overlay_roi=True)
+                + f'<h3>ROI の推移（最適点のみ）</h3><p class="muted">ROI の推移だけを点線で描き、ROI が最大になる点（青）を示しています。'
+                f'縦軸 = 広告費 {roi_scale()[1]} あたりの増分{K}、横軸 = 週次の出稿量（GRP のチャネルは GRP）。'
+                '各点の上は ROI の値、下はその点の週次出稿量です。</p>'
+                + fig_roi_curves(weekly_curve, weekly_points, channels, zones, dotted=True, marginal=False,
+                                 marks=("max_roi",))
+                + '<h3>ROI の推移（限界ROI最大・ROI最大・推奨範囲の上限）</h3><p class="muted">同じ ROI の点線に、緑（限界ROI最大）・'
+                '青（ROI最大）・オレンジ（推奨範囲の上限 = ROI が緑の点の水準に戻る点）を示しています。'
+                '緑とオレンジは同じ高さで、その間（推奨範囲）では ROI が緑の点の水準以上に保たれます。</p>'
+                + fig_roi_curves(weekly_curve, weekly_points, channels, zones, dotted=True, marginal=False))
         weekly_app_html += ('<h2>週次の飽和曲線と実績（横軸＝adstock 後の出稿額）</h2><p class="muted">横軸 = その週に効いている出稿額'
                        '（adstock 適用後。過去の出稿の持ち越しを含み、単位は出稿額と同じ）、縦軸 = その週の貢献。'
                        f'線は推定した飽和曲線（帯は {IL} 区間）、〇は実績の各週。〇が曲線の平らな部分に多いほど、'
