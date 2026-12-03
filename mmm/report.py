@@ -567,11 +567,14 @@ def fig_roi_curves(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], 
 
 
 def fig_efficiency_zones(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str],
-                         zones: pd.DataFrame, mode: str = "zones") -> str:
+                         zones: pd.DataFrame, mode: str = "zones", overlay_roi: bool = False) -> str:
     """信頼区間を描かないシンプルな週次飽和曲線。横軸 = その週の出稿額、縦軸 = 持ち越し込みの貢献。
     mode="zones": 最大効果の 1/3・2/3 で区切った 3 段階の背景（媒体のメインカラー、左ほど濃い）と破線。
-    mode="points": 限界ROI最大（変曲点）と ROI最大の縦線（S 字のみ）。"""
+    mode="points": 限界ROI最大（変曲点）と ROI最大の縦線（S 字のみ）。
+    overlay_roi: 背景に ROI（増分 KPI ÷ 金額）の推移を点線で重ねる（右の縦軸）。"""
     n = len(chans)
+    roi_mult, _, roi_en = roi_scale()
+    labeled_line = False
     cols = min(n, 3)
     rows = int(np.ceil(n / cols))
     fig, axes = plt.subplots(rows, cols, figsize=(4.2 * cols, 3.4 * rows), squeeze=False)
@@ -635,6 +638,23 @@ def fig_efficiency_zones(curve: pd.DataFrame, points: pd.DataFrame, chans: list[
                            label="ROI falls back to its level at max marginal ROI" if not labeled_back else None)
                 _mark_kpi(ax, rb, yb, ROIBACK_COLOR, ch)
             labeled_back = True
+        if overlay_roi:
+            # 背景に ROI の推移（点線、右の縦軸）。飽和曲線のほうを手前に描く
+            cpu = _CPU.get(ch)
+            cpu = float(cpu) if cpu is not None and np.isfinite(cpu) else 1.0
+            pos = cx > 0
+            roi = cy[pos] / (cx[pos] * cpu) * roi_mult
+            ax2 = ax.twinx()
+            ax2.plot(cx[pos], roi, color=color, ls=(0, (2, 2)), lw=1.4, alpha=0.75,
+                     label="ROI (right axis)" if not labeled_line else None)
+            labeled_line = True
+            ax2.set_ylim(0, float(np.nanmax(roi)) * 1.35 if len(roi) else 1)
+            ax2.set_ylabel(f"ROI (KPI per {roi_en} spend)" if roi_mult != 1 else "ROI (KPI / spend)", fontsize=8,
+                           color="#5d6675")
+            ax2.tick_params(labelsize=7, colors="#5d6675")
+            ax2.spines[["top"]].set_visible(False)
+            ax.set_zorder(ax2.get_zorder() + 1)
+            ax.patch.set_visible(False)
         ax.set_title(f"{ch}  (S-shape)" if z["s_shape"] else ch, fontsize=10)
         ax.set_xlabel(f"weekly {xunit(ch)}", fontsize=8)
         ax.set_ylabel("contribution incl. carryover", fontsize=8)
@@ -642,10 +662,10 @@ def fig_efficiency_zones(curve: pd.DataFrame, points: pd.DataFrame, chans: list[
         ax.spines[["top", "right"]].set_visible(False)
     for j in range(n, rows * cols):
         axes[j // cols][j % cols].axis("off")
-    if labeled or labeled_roi or labeled_back:
+    if labeled or labeled_roi or labeled_back or labeled_line:
         # 凡例は図の下に置き、行数に応じて下の余白を確保（x 軸ラベルと重ならないように）
-        n_items = sum([labeled, labeled_roi, labeled_back, labeled_back])
-        bottom = (0.05 if n_items <= 2 else 0.09) / max(rows, 1) ** 0.5
+        n_items = sum([labeled, labeled_roi, labeled_back, labeled_back, labeled_line])
+        bottom = (0.05 if n_items <= 2 else 0.09 if n_items <= 4 else 0.15) / max(rows, 1) ** 0.5
         fig.tight_layout(rect=(0, bottom, 1, 1))
         fig.legend(loc="lower center", fontsize=8, frameon=False, bbox_to_anchor=(0.5, 0.0), ncol=2)
     else:
@@ -1191,7 +1211,12 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                 '点線は限界 ROI（あと少し増やしたときの、追加分の ROI）で、青の点で ROI の曲線と交わります'
                 '（それより右では追加分の効率が平均を下回るので、ROI は下がり始めます）。'
                 '各点の左上は ROI の値、右下はその点の週次出稿量です。C 字の媒体は、出稿 0 に近いほど ROI が高い右下がりの曲線になります。</p>'
-                + fig_roi_curves(weekly_curve, weekly_points, channels, zones))
+                + fig_roi_curves(weekly_curve, weekly_points, channels, zones)
+                + f'<h3>飽和曲線と ROI の推移（重ね合わせ）</h3><p class="muted">上の飽和曲線（実線、左の縦軸 = 1 週あたりの増分{K}）の'
+                f'背景に、ROI の推移を点線（右の縦軸 = 広告費 {roi_scale()[1]} あたりの増分{K}）で重ねています。'
+                '飽和曲線が立ち上がる途中で ROI が上がり、青の点（ROI最大）で ROI の点線が頂点になり、その先は飽和曲線が寝ていくにつれて '
+                'ROI が下がっていく関係が一度に見えます。緑・青・オレンジの点と数字は上の飽和曲線と同じです。</p>'
+                + fig_efficiency_zones(weekly_curve, weekly_points, channels, zones, mode="points", overlay_roi=True))
         weekly_app_html += ('<h2>週次の飽和曲線と実績（横軸＝adstock 後の出稿額）</h2><p class="muted">横軸 = その週に効いている出稿額'
                        '（adstock 適用後。過去の出稿の持ち越しを含み、単位は出稿額と同じ）、縦軸 = その週の貢献。'
                        f'線は推定した飽和曲線（帯は {IL} 区間）、〇は実績の各週。〇が曲線の平らな部分に多いほど、'
