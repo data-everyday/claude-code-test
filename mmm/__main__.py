@@ -61,6 +61,19 @@ def main(argv=None) -> int:
     p_op.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
     p_op.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
 
+    p_mx = sub.add_parser("mixplan", help="車種別の目標に対する必要予算と媒体配分（TV はプランで固定。再推定なし）")
+    p_mx.add_argument("--config", default="mmm_config.yaml")
+    p_mx.add_argument("--targets", required=True, help="車種別の目標の表（列: 車種, 開始, 終了, 全体目標, 任意: 広告比率, TV列）")
+    p_mx.add_argument("--tv-plan", help="TV の週次 GRP プラン（CSV / Excel。週の初日の列と、車種ごとの GRP の列）")
+    p_mx.add_argument("--tv-channel", default="tv", help="TV のチャネル名（既定 tv）")
+    p_mx.add_argument("--date-col", help="TV プランの日付の列名（省略時は 1 列目）")
+    p_mx.add_argument("--channels", default="youtube,ott,display,search,social", help="配分する媒体（カンマ区切り）")
+    p_mx.add_argument("--ad-share", type=float, default=0.2, help="広告比率の既定（目標の表に列があればそちらを優先）")
+    p_mx.add_argument("--cap", type=float, default=1.5, help="週額の上限 = 過去の最大の週次出稿額 × cap")
+    p_mx.add_argument("--probability", type=float, default=0.5, help="達成確率（0.5 = 中央値で目標に届く予算）")
+    p_mx.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
+    p_mx.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
+
     p_s = sub.add_parser("sample-data", help="動作確認用の合成データを生成")
     p_s.add_argument("--out", default="data/sample_mmm.csv")
     p_s.add_argument("--weeks", type=int, default=156)
@@ -96,6 +109,8 @@ def main(argv=None) -> int:
         return _plan_effects(cfg, args)
     if args.cmd == "optimize":
         return _optimize(cfg, args)
+    if args.cmd == "mixplan":
+        return _mixplan(cfg, args)
 
     from .pipeline import run
 
@@ -247,6 +262,67 @@ def _plan_effects(cfg, args) -> int:
         rep_path = cfg.output_dir / f"plan_effects_{args.channel}.html"
         build_plan_report(rep_path, cfg=cfg, res=res)
         print(f"レポート: {rep_path}")
+    return 0
+
+
+def _mixplan(cfg, args) -> int:
+    from pathlib import Path
+
+    import pandas as pd
+
+    from .analysis import set_interval
+    from .data import build_model_data, check_fingerprint, load_dataframe
+    from .mixplan import load_targets, plan_mix
+    from .mixplan_report import build_mix_report
+    from .model import BayesianMMM
+    from .plan_effects import load_plan_file
+    from .scenario import load_posterior
+
+    set_interval(cfg.interval)
+    post_path = Path(args.posterior) if args.posterior else cfg.output_dir / "posterior.nc"
+    if not post_path.exists():
+        print(f"{post_path} がありません。先に `python -m mmm run` で推定してください")
+        return 1
+    md = build_model_data(load_dataframe(cfg), cfg)
+    posterior = load_posterior(post_path)
+    msg = check_fingerprint(md, post_path.parent, cfg)
+    if msg:
+        print("❌ " + msg)
+        return 1
+    mmm = BayesianMMM(cfg, md)
+    tg = load_targets(args.targets)
+    chans = [c.strip() for c in args.channels.split(",") if c.strip()]
+    results = []
+    try:
+        for _, r in tg.iterrows():
+            name = str(r["車種"]).strip()
+            tv_col = str(r["TV列"]).strip() if "TV列" in tg.columns and pd.notna(r.get("TV列")) else name
+            series = load_plan_file(args.tv_plan, tv_col, args.date_col) if args.tv_plan else None
+            share = float(r["広告比率"]) if "広告比率" in tg.columns and pd.notna(r.get("広告比率")) else args.ad_share
+            share = share / 100 if share > 1 else share
+            res = plan_mix(md, mmm, posterior, period=(str(r["開始"]), str(r["終了"])), total_target=float(r["全体目標"]),
+                           ad_share=share, tv_channel=args.tv_channel if series is not None else None,
+                           tv_series=series, channels=chans, cap=args.cap, probability=args.probability, name=name)
+            res["cap"] = args.cap
+            results.append(res)
+            print(f"[{name}] {res['period_start']:%Y-%m-%d}〜{res['period_end']:%Y-%m-%d}（{res['weeks']}週）: "
+                  f"広告で取る目標 {res['ad_target']:,.0f}（全体 {res['total_target']:,.0f} × {share:.0%}）"
+                  f" = TV {res['tv_visits']:,.0f} ＋ TV以外 {res['remaining_target']:,.0f} → TV以外の必要予算 "
+                  f"{res['digital_budget']:,.0f}" + ("" if res["feasible"] else "（⚠ 上限まで出しても届かない）"))
+    except ValueError as e:
+        print(f"❌ {e}")
+        return 1
+    out = cfg.output_dir
+    rows = []
+    for r in results:
+        t = r["table"].copy()
+        t.insert(0, "車種", r["name"])
+        rows.append(t)
+    pd.concat(rows, ignore_index=True).to_csv(out / "mixplan_allocation.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame([{k: v for k, v in r.items() if k != "table"} for r in results]).to_csv(
+        out / "mixplan_summary.csv", index=False, encoding="utf-8-sig")
+    build_mix_report(out / "mixplan.html", cfg=cfg, results=results)
+    print(f"出力: {out / 'mixplan_summary.csv'}、{out / 'mixplan_allocation.csv'}\nレポート: {out / 'mixplan.html'}")
     return 0
 
 

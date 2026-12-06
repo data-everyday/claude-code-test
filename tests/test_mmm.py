@@ -1291,3 +1291,54 @@ def test_target_budget_optimization(tmp_path):
                                        encoding="utf-8")
     assert main(["optimize", "--config", str(path), "--opt-file", str(tmp_path / "opt.yaml")]) == 0
     assert (cfg.output_dir / "budget_target.html").exists() and (cfg.output_dir / "budget_target.csv").exists()
+
+
+def test_mixplan_per_model(tmp_path):
+    """車種別: 広告で取る目標 = 全体 × 広告比率、TV はプランで固定、残りを TV 以外の最小予算で。"""
+    from types import SimpleNamespace  # noqa: F401
+    from mmm.__main__ import main
+    from mmm.mixplan import plan_mix
+    from mmm.pipeline import run
+    from mmm.plan_effects import load_plan_file
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    df = pd.read_csv(tmp_path / "d.csv")
+    md = build_model_data(validate_dataframe(df, cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    from mmm.scenario import load_posterior
+    post = load_posterior(cfg.output_dir / "posterior.nc")
+    weeks = pd.date_range("2030-01-07", periods=30, freq="7D")
+    plan = pd.DataFrame({"week_start": weeks.strftime("%Y-%m-%d"),
+                         "A": [400] * 6 + [0] * 24, "B": [0] * 30})
+    plan.to_csv(tmp_path / "tv.csv", index=False)
+    tvA = load_plan_file(tmp_path / "tv.csv", "A")
+    per = ("2030-01-07", "2030-07-28")
+    tv_only = plan_mix(md, mmm, post, period=per, total_target=1.0, ad_share=0.2, tv_channel="tv",
+                       tv_series=tvA, channels=["search", "social"], n_draws=150, name="A")
+    assert tv_only["digital_budget"] == 0 and tv_only["feasible"]  # TV だけで届く
+    tv_v = tv_only["tv_visits"]
+    r1 = plan_mix(md, mmm, post, period=per, total_target=(tv_v + 300) / 0.2, ad_share=0.2, tv_channel="tv",
+                  tv_series=tvA, channels=["search", "social"], n_draws=150, name="A")
+    r2 = plan_mix(md, mmm, post, period=per, total_target=(tv_v + 600) / 0.2, ad_share=0.2, tv_channel="tv",
+                  tv_series=tvA, channels=["search", "social"], n_draws=150, name="A")
+    assert r1["ad_target"] == pytest.approx(tv_v + 300) and r1["feasible"]
+    assert r1["expected_ad_visits"] >= r1["ad_target"] * 0.999
+    assert r2["digital_budget"] > r1["digital_budget"] > 0
+    t = r1["table"].set_index("媒体")
+    assert (t.loc[["search", "social"], "週次出稿額"] <= t.loc[["search", "social"], "週額の上限"] + 1e-6).all()
+    assert t.loc[["search", "social"], "期間の出稿額"].sum() == pytest.approx(r1["digital_budget"])
+    far = plan_mix(md, mmm, post, period=per, total_target=1e9, ad_share=0.2, tv_channel="tv", tv_series=tvA,
+                   channels=["search"], n_draws=80, name="A")
+    assert not far["feasible"]
+    with pytest.raises(ValueError, match="チャネル名"):
+        plan_mix(md, mmm, post, period=per, total_target=100, ad_share=0.2, tv_channel="tv", tv_series=tvA,
+                 channels=["youtube"], n_draws=20)
+    pd.DataFrame({"車種": ["A", "B"], "開始": ["2030-01-07"] * 2, "終了": ["2030-07-28"] * 2,
+                  "全体目標": [(tv_v + 300) / 0.2, 2000], "広告比率": [0.2, 20]}).to_csv(tmp_path / "tg.csv", index=False)
+    assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg.csv"), "--tv-plan",
+                 str(tmp_path / "tv.csv"), "--channels", "search,social"]) == 0
+    sm = pd.read_csv(cfg.output_dir / "mixplan_summary.csv").set_index("name")
+    assert sm.loc["B", "ad_share"] == pytest.approx(0.2) and sm.loc["B", "tv_visits"] == 0
+    assert (cfg.output_dir / "mixplan.html").exists()
