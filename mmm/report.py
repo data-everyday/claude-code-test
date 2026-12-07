@@ -568,6 +568,59 @@ def fig_roi_curves(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], 
     return _img(fig)
 
 
+def _plain_right(ch: str, points: pd.DataFrame, zones: pd.DataFrame) -> float:
+    """シンプル版のグラフの横軸の右端（「効率が最も良い点」のグラフと同じ範囲）。"""
+    z = zones[zones["channel"] == ch].iloc[0]
+    pmax = float(points.loc[points["channel"] == ch, "spend"].max())
+    right = pmax * 1.3
+    if z["s_shape"]:
+        far = z.get("roi_back", np.nan)
+        far = far if np.isfinite(far) else z.get("max_roi", np.nan)
+        if np.isfinite(far):
+            right = max(right, min(float(far) * 1.12, pmax * 3))
+    return right
+
+
+def _plain_axes(ax, ch: str, y_decimals: bool = False) -> None:
+    """シンプル版の軸: 黒、カンマ区切りの目盛（指数表記なし）。GRP のチャネルの横軸は 100 刻み。"""
+    ax.set_title(ch, fontsize=10, color="black")
+    ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(
+        (lambda v, _: f"{v:,.2f}".rstrip("0").rstrip(".")) if y_decimals else (lambda v, _: f"{v:,.0f}")))
+    if _UNITS.get(ch):  # GRP などの出稿量のチャネル
+        ax.xaxis.set_major_locator(matplotlib.ticker.MultipleLocator(100))
+    else:  # 金額のチャネル（100 円刻みでは細かすぎるため、きりのよい間隔を自動で）
+        ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5))
+    ax.tick_params(labelsize=8, colors="black")
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.spines[["left", "bottom"]].set_color("black")
+
+
+def fig_roi_plain(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], zones: pd.DataFrame) -> str:
+    """縦軸・横軸・目盛ラベル・曲線だけのモノクロの ROI 曲線（資料に貼る用）。縦軸 = 広告費 M あたりの増分 KPI。"""
+    mult = roi_scale()[0]
+    n = len(chans)
+    cols = min(n, 3)
+    rows = int(np.ceil(n / cols))
+    fig, axes = plt.subplots(rows, cols, figsize=(4.2 * cols, 3.2 * rows), squeeze=False)
+    for i, ch in enumerate(chans):
+        ax = axes[i // cols][i % cols]
+        right = _plain_right(ch, points, zones)
+        c = curve[(curve["channel"] == ch) & (curve["effective_spend"] > 0) & (curve["effective_spend"] <= right)]
+        x, y = c["effective_spend"].to_numpy(), c["contribution_mean"].to_numpy()
+        cpu = _CPU.get(ch)
+        cpu = float(cpu) if cpu is not None and np.isfinite(cpu) else 1.0
+        roi = y / (x * cpu) * mult
+        ax.plot(x, roi, color="black", lw=1.8)
+        ax.set_xlim(0, float(x.max()))
+        ax.set_ylim(0, float(np.nanmax(roi)) * 1.1)
+        _plain_axes(ax, ch, y_decimals=True)
+    for j in range(n, rows * cols):
+        axes[j // cols][j % cols].axis("off")
+    fig.tight_layout()
+    return _img(fig)
+
+
 def fig_saturation_plain(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], zones: pd.DataFrame) -> str:
     """縦軸・横軸・目盛ラベル・曲線だけのモノクロの週次飽和曲線（資料に貼る用）。補助線・点・数値の表記なし。
     横軸の範囲は「効率が最も良い点」のグラフと同じ。各グラフの上に媒体名だけを表示。"""
@@ -577,27 +630,12 @@ def fig_saturation_plain(curve: pd.DataFrame, points: pd.DataFrame, chans: list[
     fig, axes = plt.subplots(rows, cols, figsize=(4.2 * cols, 3.2 * rows), squeeze=False)
     for i, ch in enumerate(chans):
         ax = axes[i // cols][i % cols]
-        z = zones[zones["channel"] == ch].iloc[0]
-        pmax = float(points.loc[points["channel"] == ch, "spend"].max())
-        right = pmax * 1.3
-        if z["s_shape"]:
-            far = z.get("roi_back", np.nan)
-            far = far if np.isfinite(far) else z.get("max_roi", np.nan)
-            if np.isfinite(far):
-                right = max(right, min(float(far) * 1.12, pmax * 3))
+        right = _plain_right(ch, points, zones)
         c = curve[(curve["channel"] == ch) & (curve["effective_spend"] <= right)]
         ax.plot(c["effective_spend"], c["contribution_mean"], color="black", lw=1.8)
         ax.set_xlim(0, float(c["effective_spend"].max()))
         ax.set_ylim(0, float(c["contribution_mean"].max()) * 1.08)
-        ax.set_title(ch, fontsize=10, color="black")
-        # 目盛は「1e7」のような指数表記を使わず、カンマ区切りの数値で
-        fmt_ = matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}")
-        ax.xaxis.set_major_formatter(fmt_)
-        ax.yaxis.set_major_formatter(fmt_)
-        ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5))
-        ax.tick_params(labelsize=8, colors="black")
-        ax.spines[["top", "right"]].set_visible(False)
-        ax.spines[["left", "bottom"]].set_color("black")
+        _plain_axes(ax, ch)
     for j in range(n, rows * cols):
         axes[j // cols][j % cols].axis("off")
     fig.tight_layout()
@@ -1245,6 +1283,10 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                 f'（資料に貼る用）。横軸 = 週次の出稿量（GRP のチャネルは GRP、それ以外は金額）、縦軸 = その週の出稿が生む増分{K}'
                 '（持ち越し込み、1 週あたり）。</p>'
                 + fig_saturation_plain(weekly_curve, weekly_points, channels, zones)
+                + f'<h3>ROI の曲線（シンプル版・モノクロ）</h3><p class="muted">同じ範囲の ROI の曲線を、縦軸・横軸・目盛ラベル・曲線だけで'
+                f'描いたものです（資料に貼る用）。縦軸 = ROI（広告費 {roi_scale()[1]} あたりの増分{K}）、横軸 = 週次の出稿量。'
+                'シンプル版の 2 つのグラフは、GRP のチャネルの横軸を 100 刻みの目盛にしています（金額のチャネルは、きりのよい間隔）。</p>'
+                + fig_roi_plain(weekly_curve, weekly_points, channels, zones)
                 + f'<h3>出稿量と ROI の関係（上の飽和曲線から計算）</h3><p class="muted">横軸 = 週次の出稿量（GRP のチャネルは GRP）、'
                 f'縦軸 = ROI（増分{K} ÷ 広告費。広告費 {roi_scale()[1]} あたり）。毎週その量を出稿し続けたときの値です。'
                 'S 字の媒体では、ROI は<b>青の点（ROI最大）を頂点とする山なりの曲線</b>になります。'
