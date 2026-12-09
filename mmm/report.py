@@ -621,6 +621,34 @@ def fig_roi_plain(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], z
     return _img(fig)
 
 
+def fig_roi_sim(sim: pd.DataFrame) -> str:
+    """媒体ごとに 2 つのグラフ: 左 = 週ごとの増分（② その週の合計、持ち越し込み）、右 = その累積。"""
+    chans = list(dict.fromkeys(sim["channel"]))
+    n = len(chans)
+    fig, axes = plt.subplots(n, 2, figsize=(11, 2.9 * n), squeeze=False)
+    for k, ch in enumerate(chans):
+        d = sim[sim["channel"] == ch]
+        x = pd.to_datetime(d["week"])
+        color = PALETTE[k % len(PALETTE)]
+        r = d.iloc[0]
+        amt = (f"{r['weekly_activity']:,.1f} {r['unit']}/week" if r["unit"] != "円"
+               else f"{r['weekly_cost']:,.0f} JPY/week")
+        a1, a2 = axes[k]
+        a1.bar(x, d["contribution"], width=5, color=color)
+        a1.set_title(f"{ch}: weekly contribution  ({amt})", fontsize=9.5)
+        a2.plot(x, d["cumulative"], color=color, lw=2)
+        a2.fill_between(x, d["cumulative"], color=color, alpha=0.12, lw=0)
+        a2.set_title(f"{ch}: cumulative  ({d['cumulative'].iloc[-1]:,.0f} after {len(d)} weeks)", fontsize=9.5)
+        for a in (a1, a2):
+            a.set_ylim(0, None)
+            a.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+            a.tick_params(labelsize=7.5)
+            a.spines[["top", "right"]].set_visible(False)
+        fig.autofmt_xdate()
+    fig.tight_layout()
+    return _img(fig)
+
+
 def fig_saturation_plain(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], zones: pd.DataFrame) -> str:
     """縦軸・横軸・目盛ラベル・曲線だけのモノクロの週次飽和曲線（資料に貼る用）。補助線・点・数値の表記なし。
     横軸の範囲は「効率が最も良い点」のグラフと同じ。各グラフの上に媒体名だけを表示。"""
@@ -844,7 +872,7 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                  opt_min: dict | None = None,
                  share_ci: dict | None = None,
                  ext_cols: list | None = None,
-                 zones: pd.DataFrame | None = None) -> None:
+                 zones: pd.DataFrame | None = None, roi_sim: pd.DataFrame | None = None) -> None:
     IL = interval_label()
     set_units(summ)
     hero_html = ""  # 冒頭で目立たせる「広告による増分のシェア」（下で total_kpi 等の計算後に作成）
@@ -1310,6 +1338,27 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                 '青（ROI最大）・オレンジ（推奨範囲の上限 = ROI が緑の点の水準に戻る点）を示しています。'
                 '緑とオレンジは同じ高さで、その間（推奨範囲）では ROI が緑の点の水準以上に保たれます。</p>'
                 + fig_roi_curves(weekly_curve, weekly_points, channels, zones, dotted=True, marginal=False))
+        if roi_sim is not None and len(roi_sim):
+            first = roi_sim.groupby("channel", sort=False).first()
+            last = roi_sim.groupby("channel", sort=False).last()
+            sv = pd.DataFrame({
+                "媒体": first.index,
+                "毎週の出稿量（ROI最大）": [act(v, c) for v, c in zip(first["weekly_activity"], first.index)],
+                "1 週目の増分": first["contribution"].to_numpy(),
+                "最大の週の増分": roi_sim.groupby("channel", sort=False)["contribution"].max().to_numpy(),
+                f"{len(roi_sim) // max(len(first), 1)} 週の累積": last["cumulative"].to_numpy(),
+                "累積の出稿額": last["cumulative_cost"].to_numpy(),
+            })
+            skipped = [c for c in channels if c not in set(first.index)]
+            weekly_html += (
+                f'<h2>ROI 最適な出稿を毎週続けた場合の貢献の推移</h2><p class="muted">媒体ごとに、ROI が最大になる週次出稿量（青の点）を '
+                f'{roi_sim["week"].iloc[0]} から毎週続けた場合の、<b>その媒体による増分{K}（② その週の合計 = 持ち越し込み）</b>の'
+                '週ごとの値（左）と累積（右）です。開始より前の出稿はない（持ち越しなし）として計算しているので、最初の数週は持ち越しが'
+                '積み上がる途中で小さく、その後は毎週ほぼ一定になります。週の値は、合計（推定の中央値）を平均的な効果の出方で各週に'
+                '配分したもので、足すと累積に一致します。季節性など広告以外の要因は含みません。'
+                + (f'C 字の媒体（{"、".join(skipped)}）は、ROI が最大になるのが出稿 0 のときなので対象外です。' if skipped else "")
+                + '</p>' + f'<div class="scroll">{_table(sv, {c: "{:,.0f}" for c in sv.columns[2:]})}</div>'
+                + fig_roi_sim(roi_sim))
         weekly_app_html += ('<h2>週次の飽和曲線と実績（横軸＝adstock 後の出稿額）</h2><p class="muted">横軸 = その週に効いている出稿額'
                        '（adstock 適用後。過去の出稿の持ち越しを含み、単位は出稿額と同じ）、縦軸 = その週の貢献。'
                        f'線は推定した飽和曲線（帯は {IL} 区間）、〇は実績の各週。〇が曲線の平らな部分に多いほど、'

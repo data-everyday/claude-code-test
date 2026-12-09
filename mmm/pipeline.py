@@ -65,6 +65,8 @@ def run(cfg: Config) -> dict:
                                   auto=cfg.cpa_lines_auto)
               if (cfg.cpa_lines or cfg.cpa_lines_per_channel or cfg.cpa_lines_auto) else None)
     sat_table = analysis.saturation_table(md, mmm, fit, zones, step=cfg.saturation_table_step)
+    from .mixplan import roi_optimal_simulation
+    roi_sim = roi_optimal_simulation(md, mmm, fit.posterior, zones, cfg.roi_sim_start, cfg.roi_sim_weeks)
     wk_curve, wk_points = analysis.weekly_saturation(md, mmm, fit, optimal=opt_line,
                                                      sat_levels=sat_levels)
     base = analysis.baseline_components(md, fit)
@@ -110,6 +112,8 @@ def run(cfg: Config) -> dict:
     wk_points.to_csv(out / "weekly_saturation_points.csv", index=False)
     sat_levels.to_csv(out / "saturation_levels.csv", index=False)
     zones.to_csv(out / "efficiency_zones.csv", index=False)
+    if len(roi_sim):
+        roi_sim.to_csv(out / "roi_optimal_simulation.csv", index=False, encoding="utf-8-sig")
     # 「毎週 ○ GRP（○ 円）出稿したら 1 週あたり何 KPI」の早見表（全チャネル + チャネル別。Excel で開けるよう BOM 付き）
     sat_table.to_csv(out / "saturation_table.csv", index=False, encoding="utf-8-sig")
     for ch in sat_table["チャネル"].unique():
@@ -151,7 +155,7 @@ def run(cfg: Config) -> dict:
                  optimal_line=opt_line, events=events_df,
                  sat_levels=sat_levels, cpa_levels=cpa_df,
                  controls=(ctl_sum, ctl_weekly), settings=settings, params=params_df,
-                 opt_min=opt_min, share_ci=share_ci, zones=zones,
+                 opt_min=opt_min, share_ci=share_ci, zones=zones, roi_sim=roi_sim,
                  ext_cols=ext_cols if cfg.decomp_show_external else [])
     log.info("レポート出力: %s", report_path)
 

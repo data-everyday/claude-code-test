@@ -80,6 +80,8 @@ class Config:
     start_date: str | None = None  # 学習期間の開始（この日以降の週）。None = データの最初から
     end_date: str | None = None  # 学習期間の終了（この日以前の週）。None = KPI がある最後の週まで
     roi_per: float | None = None  # ROI を「広告費 M あたり」で表示する M（None = データから自動）
+    roi_sim_start: str | None = None  # ROI 最適な出稿を続けた場合の推移の開始週（None = 学習データの翌週）
+    roi_sim_weeks: int = 52  # その週数
     decomp_show_external: bool = True  # 貢献度分解に外部要因（コントロール・イベント）を分けて表示
     scenarios: list[dict[str, Any]] = field(default_factory=list)
 
@@ -422,6 +424,8 @@ def load_config(path: str | Path, overrides: dict[str, Any] | None = None) -> Co
                                for k, v in (_get(raw, "report.cpa_lines_per_channel", {}) or {}).items()},
         cpa_lines_auto=bool(_get(raw, "report.cpa_lines_auto", True)),
         roi_per=_roi_per(_get(raw, "report.roi_per")),
+        roi_sim_start=_date_or_none(_get(raw, "report.roi_sim_start")),
+        roi_sim_weeks=int(_get(raw, "report.roi_sim_weeks", 52) or 52),
         start_date=_date_or_none(_get(raw, "data.start_date")),
         end_date=_date_or_none(_get(raw, "data.end_date")),
         saturation_table_step={str(k): float(v) for k, v in

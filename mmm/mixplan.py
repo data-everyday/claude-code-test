@@ -184,3 +184,34 @@ def load_targets(path) -> pd.DataFrame:
     df = df.dropna(subset=["車種"]).copy()
     df["全体目標"] = pd.to_numeric(df["全体目標"].astype(str).str.replace(",", ""), errors="raise")
     return df
+
+
+def roi_optimal_simulation(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: pd.DataFrame,
+                           start: str | None = None, weeks: int = 52, n_draws: int = 400) -> pd.DataFrame:
+    """媒体ごとに、ROI が最大になる週次出稿量（S 字の媒体の青の点）を start から毎週 weeks 週続けた場合の、
+    週ごとの増分（② その週の合計、持ち越し込み）と累積値。
+
+    開始より前の出稿は 0（持ち越しなし）として計算。週の値は「合計の中央値を平均的な効果の出方で各週に配分」
+    （plan_effects と同じ配分方式）なので、週の値を足すと累積に一致する。C 字の媒体は ROI 最大が出稿 0 のため対象外。
+    """
+    from .plan_effects import _allocate
+
+    start_ts = pd.Timestamp(start) if start else pd.Timestamp(md.dates.max()) + pd.Timedelta(days=7)
+    dates = pd.date_range(start_ts, periods=int(weeks), freq="7D")
+    p = _draw_params(mmm, posterior, n_draws)
+    rows = []
+    for i, ch in enumerate(md.channel_names):
+        z = zones.loc[zones["channel"] == ch].iloc[0]
+        x = z.get("max_roi", np.nan)
+        if not (z["s_shape"] and np.isfinite(x) and x > 0):
+            continue
+        e = channel_series_draws(md, mmm, p, i, np.full(len(dates), float(x)))
+        wk = _allocate(e)
+        cum = np.cumsum(wk)
+        unit = md.units[i] or "円"
+        cost = float(x) * float(md.cpu[i])
+        for t, d in enumerate(dates):
+            rows.append({"channel": ch, "week": d.strftime("%Y-%m-%d"), "week_no": t + 1, "unit": unit,
+                         "weekly_activity": float(x), "weekly_cost": cost, "contribution": float(wk[t]),
+                         "cumulative": float(cum[t]), "cumulative_cost": cost * (t + 1)})
+    return pd.DataFrame(rows)

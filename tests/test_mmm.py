@@ -1342,3 +1342,25 @@ def test_mixplan_per_model(tmp_path):
     sm = pd.read_csv(cfg.output_dir / "mixplan_summary.csv").set_index("name")
     assert sm.loc["B", "ad_share"] == pytest.approx(0.2) and sm.loc["B", "tv_visits"] == 0
     assert (cfg.output_dir / "mixplan.html").exists()
+
+
+def test_roi_optimal_simulation(tmp_path):
+    """ROI 最大の週次出稿を毎週続けた場合: 週の値の和 = 累積、持ち越しが積み上がって一定に近づく、C 字は対象外。"""
+    from mmm.analysis import efficiency_zones
+    from mmm.mixplan import roi_optimal_simulation
+
+    cfg = load_config(_write_cfg(tmp_path))
+    df = pd.read_csv(tmp_path / "d.csv")
+    md = build_model_data(validate_dataframe(df, cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    fit = mmm.fit()
+    z = efficiency_zones(md, mmm, fit)
+    sim = roi_optimal_simulation(md, mmm, fit.posterior, z, "2027-03-15", 20, n_draws=150)
+    s_chans = list(z.loc[z["s_shape"], "channel"])
+    assert set(sim["channel"]) == set(s_chans)
+    for ch, d in sim.groupby("channel"):
+        assert d["week"].iloc[0] == "2027-03-15" and len(d) == 20
+        assert d["cumulative"].iloc[-1] == pytest.approx(d["contribution"].sum(), rel=1e-9)
+        assert d["weekly_activity"].iloc[0] == pytest.approx(float(z.loc[z["channel"] == ch, "max_roi"].iloc[0]))
+        c = d["contribution"].to_numpy()
+        assert c[-1] >= c[0] and abs(c[-1] - c[-2]) <= 0.02 * max(c[-1], 1e-9)  # 終盤はほぼ一定

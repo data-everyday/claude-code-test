@@ -106,6 +106,7 @@ def build_config(*, csv_path: str, date_column: str, target_column: str, channel
                  value_per_kpi: float = 0, gross_margin: float = 1.0,
                  cpa_lines: list[float] | None = None, cpa_lines_auto: bool = True, roi_per: float = 0,
                  saturation_table_step: str = "", train_start: str = "", train_end: str = "",
+                 roi_sim_start: str = "", roi_sim_weeks: int = 52,
                  delayed_peak_max: float = 0,
                  cpa_lines_per_channel: str = "", saturation_default: str = "auto",
                  saturation_per_channel: str = "", minimize_spend: bool = True,
@@ -182,6 +183,7 @@ def build_config(*, csv_path: str, date_column: str, target_column: str, channel
                    else [float(x) for x in cpa_lines],
                    "cpa_lines_auto": bool(cpa_lines_auto),
                    "roi_per": float(roi_per) if roi_per else None,
+                   "roi_sim_start": (roi_sim_start or "").strip() or None, "roi_sim_weeks": int(roi_sim_weeks),
                    "saturation_table_step": {k: v for k, v in parse_kv(saturation_table_step).items() if v > 0},
                    "cpa_lines_per_channel": {e["name"]: [float(x) for x in e["periods"]]
                                              for e in parse_custom_events(cpa_lines_per_channel)}},
