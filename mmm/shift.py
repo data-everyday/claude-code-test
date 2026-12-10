@@ -225,7 +225,9 @@ def compare_scenarios(md: ModelData, mmm: BayesianMMM, posterior: dict, scen: di
                       cpu: dict | None = None, n_draws: int = 500) -> dict:
     """シナリオごとの評価期間内の増分来場（持ち越し込み）を比べる。
 
-    history=True: シナリオの最初の週より前は、推定データの実績の出稿を入れる（実績からの持ち越しを含める）。
+    history=True: シナリオの最初の週より前に推定データの実績の出稿を入れ、飽和の位置に反映する。
+    表示する増分は「シナリオの出稿による分」= (実績 + シナリオ) − (実績 + 出稿 0)。実績の出稿そのものの持ち越しは含めない
+    （history=False の値は plan-effects の ② の合計と一致する）。
     シナリオに含まれない媒体は計算に入れない（= シナリオに入れた媒体の増分だけを比べる）。"""
     if not scen:
         raise ValueError("シナリオがありません")
@@ -254,6 +256,7 @@ def compare_scenarios(md: ModelData, mmm: BayesianMMM, posterior: dict, scen: di
     p = _draw_params(mmm, posterior, n_draws)
     D = len(p["beta"])
     res_draws: dict[str, np.ndarray] = {}
+    base_e: dict[str, np.ndarray] = {}
     weekly: dict[str, np.ndarray] = {}
     rows = []
     for nm, df in scen.items():
@@ -264,6 +267,9 @@ def compare_scenarios(md: ModelData, mmm: BayesianMMM, posterior: dict, scen: di
             x = _series_on(df, ch, grid)
             xs = np.concatenate([md.spend[hist_m, i], x]) if n_hist else x
             e = channel_series_draws(md, mmm, p, i, xs)[:, n_hist:]
+            if n_hist:  # 実績だけ（シナリオの出稿 0）でも出る分 = 実績の持ち越しを引き、シナリオの出稿による分だけにする
+                e = e - base_e.setdefault(ch, channel_series_draws(
+                    md, mmm, p, i, np.concatenate([md.spend[hist_m, i], np.zeros(len(grid))]))[:, n_hist:])
             v = e[:, in_p].sum(axis=1)
             tot += v
             wk += e

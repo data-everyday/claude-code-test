@@ -1399,6 +1399,16 @@ def test_shift_scenarios(tmp_path):
     assert s.loc[names[2], "増分来場（期間内）"] >= s.loc[names[1], "増分来場（期間内）"] * 0.99
     w = res["weekly"]
     assert w["現行"].sum() == pytest.approx(s.loc["現行", "増分来場（期間内）"], rel=1e-6)
+    # 実績の持ち越しは含めない: 出稿 0 のシナリオは 0、履歴なしの値は plan-effects の ② の合計と一致
+    from mmm.plan_effects import series_effects
+    zero = {"ゼロ": scen["現行"] * 0}
+    assert compare_scenarios(md, mmm, post, zero, n_draws=60)["summary"]["増分来場（期間内）"].iloc[0] == 0
+    one = {"現行": scen["現行"][["tv"]]}
+    r_nh = compare_scenarios(md, mmm, post, one, history=False, n_draws=200)
+    pe = series_effects(md, mmm, post, "tv", pd.DataFrame({"date": weeks, "value": cur}).astype({"value": float}),
+                        n_draws=200)
+    pe_tot = float(pe[pe["区分"].astype(str).str.contains("合計")].iloc[-1]["② その週の合計（持ち越し込み）"])
+    assert r_nh["summary"]["増分来場（期間内）"].iloc[0] == pytest.approx(pe_tot, rel=1e-9)
     assert main(["shift", "--config", str(path), "--scenarios", str(tmp_path / "sc.csv"), "--reduced", "減額",
                  "--to-ch", "search", "--cpu", "tv=10", "--model-label", "CX-5"]) == 0
     assert (cfg.output_dir / "shift.html").exists() and "留意事項" in (cfg.output_dir / "shift.html").read_text()

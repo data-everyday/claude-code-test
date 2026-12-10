@@ -130,8 +130,9 @@ def build_shift_report(path, *, cfg, md, mmm, posterior, res: dict, model_label:
         curves += (f"<h3>{html.escape(ch)}（横軸 = 週の出稿量・{html.escape(unit)}）</h3>"
                    f'<p class="muted">{note}。〇はシナリオごとの、評価期間内で出稿のある週の平均の週次出稿量。</p>'
                    + fig_curve(md, curve_params(md, mmm, fit, i), i, z, pts))
-    hist = ("シナリオの最初の週より前は、推定データの実績の出稿を入れています（実績からの持ち越しを含む）。"
-            if res["history"] else "シナリオの最初の週より前の出稿は 0 としています。")
+    hist = ("増分来場は、シナリオの出稿による分です（シナリオの最初の週より前の実績の出稿は、飽和の位置には反映しますが、"
+            "実績の出稿そのものの持ち越し分は含めていません）。"
+            if res["history"] else "シナリオの最初の週より前の出稿は 0 としています（出稿プランの週次効果の ② の合計と同じ計算です）。")
     page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Plan Scenario Comparison</title><style>{CSS}</style></head><body><main>
