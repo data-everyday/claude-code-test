@@ -297,6 +297,31 @@ Colab は「（任意）予算配分の最適化」のセル（金額は `5000�
 目標の表（CSV / Excel）: `車種, 開始, 終了, 全体目標`（任意: `広告比率`（0.2 や 20）, `TV列` = TV プランの列名。省略時は車種名の列）。
 媒体ごとの効果・飽和・持ち越しは推定したモデル（CX-5）の値をすべての車種に当てはめる（車種間で同じという仮定）。`--probability 0.8` で 8 割の確率で目標に届く予算。
 
+### 2 パターン（ROI 最大／目標達成）
+`python -m mmm mixplan --targets targets.csv --patterns --channels youtube,ott,display,search,social --tv-min 50 --model-label CX-5`
+（`budget_patterns_summary.csv` / `budget_patterns_allocation.csv` / `budget_patterns.html`）
+
+全媒体（TV を含む）を目標期間の全週に毎週同じ額で出稿する前提（期間より前の出稿は 0）。
+- **A. ROI 最大**：媒体ごとに平均 ROI が最大になる週次出稿（S 字）。C 字の媒体は ROI 最大が 0 になるため、最大効果の 1/3 に達する出稿（`--c-point zero` で 0）
+- **A2. 全体最適**：A と同じ予算を、来場が最大になるよう媒体間で配分し直した場合
+- **B. 目標達成**：広告で取る目標を達成確率 `--probability` で満たす最小の予算（ROI は A より下がり得る）
+
+TV は週 `--tv-min` GRP 以上（ゼロにしない制約）。`--tv-mode plan --tv-plan tv_plan.csv` で TV だけプランで固定。
+目標の表の任意の列: `TV最低GRP`（車種ごとの TV の最低 GRP）、`TV単価`（1 GRP あたりの円。省略時は推定データの実績）。
+レポートの冒頭に留意事項（推定に使った車種・週数、他車種へ同じ効果を当てはめていること、データ追加で変わり得ること）を表示。
+
+## 出稿プランのシナリオ比較（TV 減額分の振替など、再推定なし）
+`python -m mmm shift --scenarios plans.csv --reduced 減額 --to-ch youtube --period 2026-10-05~2027-03-29 --model-label CX-5`
+（`shift_summary.csv` / `shift_by_channel.csv` / `shift_weekly.csv` / `shift.html`）
+
+シナリオの表（CSV / Excel）: 1 列目 = 週の初日、列名 = `シナリオ名:媒体`（例: `現行:tv`, `現行:youtube`, `減額:tv`, `減額:youtube`）。
+値はモデルの入力の単位（TV は GRP、YouTube は円）。Excel はシートごとにシナリオ（列名 = 媒体名）でも可。
+- 評価期間内の増分来場（持ち越し込み。シナリオより前は推定データの実績を入れる。`--no-history` で 0）を比べる
+- 基準（`--base`、省略時は最初のシナリオ）との差 = 同じサンプル同士の差の中央値と、差がプラスになる確率
+- `--reduced` を指定すると、基準と減額後の `--from-ch`（既定 tv）の差 × 単価（`--cpu tv=…`、省略時は実績）を `--to-ch` に足したシナリオを自動で追加。
+  足し方 `--shift-mode`: `same_weeks`（減額した週）, `even`（期間に均等）, `optimal`（来場が最大になる週の配分）
+- レポートに、振替先の媒体の飽和曲線（横軸 = 週の出稿額）と、シナリオごとの平均の週次出稿の位置を表示
+
 ## 学習期間
 - 学習に使うのは、データの中で **KPI（目的変数）に値がある週**。先頭・末尾の KPI が空欄の週（今後の出稿予定を書き足した行など）は自動で除き、途中に空欄があればエラー（0 で埋めると「KPI = 0 の週」として学習してしまうため）。
 - `data.start_date` / `data.end_date` で学習期間を明示できる（Colab は ④ の「学習期間」）。データに行を書き足しても学習期間が変わらないよう、終了日を決めておくのがおすすめ。

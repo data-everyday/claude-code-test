@@ -71,8 +71,38 @@ def main(argv=None) -> int:
     p_mx.add_argument("--ad-share", type=float, default=0.2, help="広告比率の既定（目標の表に列があればそちらを優先）")
     p_mx.add_argument("--cap", type=float, default=1.5, help="週額の上限 = 過去の最大の週次出稿額 × cap")
     p_mx.add_argument("--probability", type=float, default=0.5, help="達成確率（0.5 = 中央値で目標に届く予算）")
+    p_mx.add_argument("--patterns", action="store_true",
+                      help="2 パターン（A. ROI 最大 / A2. その予算を全体最適 / B. 目標達成の最小予算）で出す。"
+                           "全媒体を毎週一定額（--tv-mode plan で TV のみプラン固定）")
+    p_mx.add_argument("--tv-mode", choices=["constant", "plan"], default="constant",
+                      help="--patterns のときの TV の扱い: constant = 毎週一定の GRP（最適化）/ plan = プランで固定")
+    p_mx.add_argument("--tv-min", type=float, default=0.0, help="TV の週の最低 GRP（TV をゼロにしない制約。目標の表の「TV最低GRP」列が優先）")
+    p_mx.add_argument("--cpu", help="1 単位あたりの費用の上書き（例: tv=800000。目標の表の「TV単価」列が TV に優先）")
+    p_mx.add_argument("--c-point", choices=["third", "zero"], default="third",
+                      help="C 字の媒体の「ROI 最大の水準」: third = 最大効果の 1/3 に達する点 / zero = 0")
+    p_mx.add_argument("--model-label", default="", help="推定に使った車種名（留意事項に表示。例: CX-5）")
     p_mx.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
     p_mx.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
+
+    p_sh = sub.add_parser("shift", help="出稿プランのシナリオ比較（TV 減額分の YouTube 振替など。再推定なし）")
+    p_sh.add_argument("--config", default="mmm_config.yaml")
+    p_sh.add_argument("--scenarios", required=True,
+                      help="シナリオの表（CSV / Excel。1 列目 = 週の初日、列名 = シナリオ名:媒体（例: 現行:tv, 減額:tv, 減額:youtube）。"
+                           "Excel はシートごとにシナリオでも可）")
+    p_sh.add_argument("--date-col", help="日付の列名（省略時は 1 列目）")
+    p_sh.add_argument("--base", help="基準のシナリオ（省略時は最初のシナリオ）")
+    p_sh.add_argument("--reduced", help="減額後のシナリオ（指定すると振替シナリオを自動で追加）")
+    p_sh.add_argument("--from-ch", default="tv", help="減額する媒体（既定 tv）")
+    p_sh.add_argument("--to-ch", default="youtube", help="振替先の媒体（既定 youtube）")
+    p_sh.add_argument("--shift-mode", default="same_weeks,even,optimal",
+                      help="振替の足し方（カンマ区切りで複数可）: same_weeks = 減額した週 / even = 期間に均等 / optimal = 来場最大の配分")
+    p_sh.add_argument("--period", help="評価期間（例: 2026-10-05~2027-03-29。省略時はシナリオの全週）")
+    p_sh.add_argument("--cpu", help="1 単位あたりの費用の上書き（例: tv=800000）")
+    p_sh.add_argument("--no-history", action="store_true", help="シナリオより前の実績の出稿（持ち越し）を入れない")
+    p_sh.add_argument("--cap", type=float, default=1.5, help="optimal の週額の上限 = 過去の最大の週次出稿額 × cap")
+    p_sh.add_argument("--model-label", default="", help="推定に使った車種名（留意事項に表示。例: CX-5）")
+    p_sh.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
+    p_sh.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
 
     p_s = sub.add_parser("sample-data", help="動作確認用の合成データを生成")
     p_s.add_argument("--out", default="data/sample_mmm.csv")
@@ -111,6 +141,8 @@ def main(argv=None) -> int:
         return _optimize(cfg, args)
     if args.cmd == "mixplan":
         return _mixplan(cfg, args)
+    if args.cmd == "shift":
+        return _shift(cfg, args)
 
     from .pipeline import run
 
@@ -292,6 +324,8 @@ def _mixplan(cfg, args) -> int:
     mmm = BayesianMMM(cfg, md)
     tg = load_targets(args.targets)
     chans = [c.strip() for c in args.channels.split(",") if c.strip()]
+    if args.patterns:
+        return _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans)
     results = []
     try:
         for _, r in tg.iterrows():
@@ -323,6 +357,136 @@ def _mixplan(cfg, args) -> int:
         out / "mixplan_summary.csv", index=False, encoding="utf-8-sig")
     build_mix_report(out / "mixplan.html", cfg=cfg, results=results)
     print(f"出力: {out / 'mixplan_summary.csv'}、{out / 'mixplan_allocation.csv'}\nレポート: {out / 'mixplan.html'}")
+    return 0
+
+
+def _parse_cpu(text: str | None) -> dict:
+    out = {}
+    for part in (text or "").replace("、", ",").split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip()] = float(v.replace("，", "").strip().replace(",", ""))
+    return out
+
+
+def _load_model(cfg, args):
+    from pathlib import Path
+
+    from .data import build_model_data, check_fingerprint, load_dataframe
+    from .model import BayesianMMM
+    from .scenario import load_posterior
+
+    post_path = Path(args.posterior) if args.posterior else cfg.output_dir / "posterior.nc"
+    if not post_path.exists():
+        raise ValueError(f"{post_path} がありません。先に `python -m mmm run` で推定してください")
+    md = build_model_data(load_dataframe(cfg), cfg)
+    posterior = load_posterior(post_path)
+    msg = check_fingerprint(md, post_path.parent, cfg)
+    if msg:
+        raise ValueError(msg)
+    return md, BayesianMMM(cfg, md), posterior
+
+
+def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from .analysis import efficiency_zones
+    from .mixplan import plan_two_patterns
+    from .mixplan_report import build_two_report
+    from .plan_effects import load_plan_file
+
+    zones = efficiency_zones(md, mmm, SimpleNamespace(posterior=posterior))
+    cpu0 = _parse_cpu(args.cpu)
+    results = []
+    try:
+        for _, r in tg.iterrows():
+            name = str(r["車種"]).strip()
+            share = float(r["広告比率"]) if "広告比率" in tg.columns and pd.notna(r.get("広告比率")) else args.ad_share
+            share = share / 100 if share > 1 else share
+            tv_min = float(r["TV最低GRP"]) if "TV最低GRP" in tg.columns and pd.notna(r.get("TV最低GRP")) else args.tv_min
+            cpu = dict(cpu0)
+            if "TV単価" in tg.columns and pd.notna(r.get("TV単価")):
+                cpu[args.tv_channel] = float(str(r["TV単価"]).replace(",", ""))
+            series = None
+            if args.tv_mode == "plan":
+                if not args.tv_plan:
+                    raise ValueError("--tv-mode plan には --tv-plan（TV の週次 GRP プラン）が必要です")
+                tv_col = str(r["TV列"]).strip() if "TV列" in tg.columns and pd.notna(r.get("TV列")) else name
+                series = load_plan_file(args.tv_plan, tv_col, args.date_col)
+            res = plan_two_patterns(md, mmm, posterior, zones, period=(str(r["開始"]), str(r["終了"])),
+                                    total_target=float(r["全体目標"]), ad_share=share, channels=chans,
+                                    tv_channel=args.tv_channel if args.tv_channel in md.channel_names else None,
+                                    tv_mode=args.tv_mode, tv_series=series, tv_min=tv_min, cpu=cpu, cap=args.cap,
+                                    probability=args.probability, c_point=args.c_point, name=name)
+            results.append(res)
+            txt = " / ".join(f"{p['key']}: 予算 {p['budget']:,.0f} → 来場 {p['ad_visits']:,.0f}" for p in res["patterns"])
+            print(f"[{name}] 広告で取る目標 {res['ad_target']:,.0f}（全体 {res['total_target']:,.0f} × {share:.0%}）: {txt}"
+                  + ("" if res["feasible"] else "（⚠ 上限まで出しても届かない）"))
+    except ValueError as e:
+        print(f"❌ {e}")
+        return 1
+    out = cfg.output_dir
+    rows, summ = [], []
+    for r in results:
+        for p in r["patterns"]:
+            t = p["table"].copy()
+            t.insert(0, "パターン", f"{p['key']}. {p['label']}")
+            t.insert(0, "車種", r["name"])
+            rows.append(t)
+            summ.append({"車種": r["name"], "パターン": f"{p['key']}. {p['label']}", "開始": r["period_start"],
+                         "終了": r["period_end"], "週数": r["weeks"], "全体目標": r["total_target"],
+                         "広告比率": r["ad_share"], "広告で取る目標": r["ad_target"], "予算": p["budget"],
+                         "広告による来場": p["ad_visits"], "全体の見込み": p["total_visits"],
+                         "目標を達成する確率": p["prob_target_met"], "100万円あたりの来場": p["visits_per_million"],
+                         "1来場あたりの費用": p["cost_per_visit"]})
+    pd.concat(rows, ignore_index=True).to_csv(out / "budget_patterns_allocation.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame(summ).to_csv(out / "budget_patterns_summary.csv", index=False, encoding="utf-8-sig")
+    build_two_report(out / "budget_patterns.html", cfg=cfg, results=results, model_label=args.model_label)
+    print(f"出力: {out / 'budget_patterns_summary.csv'}、{out / 'budget_patterns_allocation.csv'}\n"
+          f"レポート: {out / 'budget_patterns.html'}")
+    return 0
+
+
+def _shift(cfg, args) -> int:
+    from .analysis import set_interval
+    from .shift import add_shift, compare_scenarios, load_scenarios
+    from .shift_report import build_shift_report
+
+    set_interval(cfg.interval)
+    try:
+        md, mmm, posterior = _load_model(cfg, args)
+        scen = load_scenarios(args.scenarios, args.date_col)
+        cpu = _parse_cpu(args.cpu)
+        period = None
+        if args.period:
+            a, b = [x.strip() for x in args.period.replace("〜", "~").split("~")]
+            period = (a, b)
+        base = args.base or next(iter(scen))
+        note = ""
+        if args.reduced:
+            for mode in [m.strip() for m in args.shift_mode.split(",") if m.strip()]:
+                nm, amt = add_shift(scen, md, base=base, reduced=args.reduced, from_ch=args.from_ch, to_ch=args.to_ch,
+                                    mode=mode, cpu=cpu, period=period, mmm=mmm, posterior=posterior, cap=args.cap,
+                                    history=not args.no_history)
+                note = (f"振替額 = 「{base}」と「{args.reduced}」の {args.from_ch} の差 × 1 単位あたりの費用 = "
+                        f"{amt:,.0f} 円を {args.to_ch} に足しています。")
+                print(f"シナリオを追加: {nm}（振替額 {amt:,.0f} 円）")
+        res = compare_scenarios(md, mmm, posterior, scen, base=base, period=period,
+                                history=not args.no_history, cpu=cpu)
+    except ValueError as e:
+        print(f"❌ {e}")
+        return 1
+    out = cfg.output_dir
+    res["summary"].to_csv(out / "shift_summary.csv", index=False, encoding="utf-8-sig")
+    res["per_channel"].to_csv(out / "shift_by_channel.csv", index=False, encoding="utf-8-sig")
+    res["weekly"].to_csv(out / "shift_weekly.csv", index=False, encoding="utf-8-sig")
+    build_shift_report(out / "shift.html", cfg=cfg, md=md, mmm=mmm, posterior=posterior, res=res,
+                       model_label=args.model_label, shift_note=note)
+    print(res["summary"].to_string(index=False))
+    print(f"出力: {out / 'shift_summary.csv'}、{out / 'shift_by_channel.csv'}、{out / 'shift_weekly.csv'}\n"
+          f"レポート: {out / 'shift.html'}")
     return 0
 
 

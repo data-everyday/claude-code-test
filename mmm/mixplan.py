@@ -215,3 +215,198 @@ def roi_optimal_simulation(md: ModelData, mmm: BayesianMMM, posterior: dict, zon
                          "weekly_activity": float(x), "weekly_cost": cost, "contribution": float(wk[t]),
                          "cumulative": float(cum[t]), "cumulative_cost": cost * (t + 1)})
     return pd.DataFrame(rows)
+
+
+# ----------------------------------------------------------------------
+# FY27: 「ROI 最大」と「目標達成」の 2 パターン（全媒体を毎週一定額）
+# ----------------------------------------------------------------------
+def roi_levels(md: ModelData, zones: pd.DataFrame, channels: list[str], c_point: str = "third") -> dict:
+    """媒体ごとの「ROI 最大の水準」の週次出稿量（モデルの入力の単位）。
+    S 字: 平均 ROI が最大になる点（レポートの青の点）。C 字: ROI 最大は出稿 0 になるため、
+    c_point="third" なら最大効果の 1/3 に達する点（効率が大きく鈍化しない範囲の目安）、"zero" なら 0。"""
+    out = {}
+    for ch in channels:
+        z = zones.loc[zones["channel"] == ch].iloc[0]
+        if bool(z["s_shape"]) and np.isfinite(z["max_roi"]) and z["max_roi"] > 0:
+            out[ch] = (float(z["max_roi"]), "ROI最大（S字）")
+        elif c_point == "third":
+            out[ch] = (float(z["spend_at_third"]), "最大効果の1/3（C字）")
+        else:
+            out[ch] = (0.0, "0（C字）")
+    return out
+
+
+def _const_model(md: ModelData, mmm: BayesianMMM, p: dict, idx: list[int], cpu: np.ndarray, n: int):
+    """毎週同じ額（円）を n 週出したときの、媒体ごとの期間内の増分（サンプルごと）を返す関数。"""
+    cw = [_cum_weights(mmm, p, i, n) for i in idx]
+
+    def f(amts):
+        per = []
+        for k, i in enumerate(idx):
+            u = amts[k] / cpu[k] / md.spend_scale[i]
+            per.append((hill_np((cw[k] * u)[:, :, None], p["K"][:, i][:, None], p["S"][:, i][:, None])[:, :, 0]
+                        * p["beta"][:, i][:, None] * md.y_scale).sum(axis=1))
+        return per
+    return f
+
+
+def _min_budget(achieved, lb: np.ndarray, ub: np.ndarray, target: float) -> tuple[np.ndarray, bool]:
+    """lb ≤ 週額 ≤ ub で achieved(週額) ≥ target となる、週額の合計が最小の解。"""
+    if achieved(lb) >= target:
+        return lb.copy(), True
+    if achieved(ub) < target:
+        return ub.copy(), False
+    span = np.maximum(ub - lb, 1e-9)
+    tgt_s = max(abs(target), 1e-9)
+
+    def amt(z):
+        return lb + z * span
+    cons = [{"type": "ineq", "fun": lambda z: (achieved(amt(z)) - target) / tgt_s}]
+    best = None
+    for start in (0.5, 0.25, 0.9, 0.1):
+        r = minimize(lambda z: amt(z).sum() / ub.sum(), np.full(len(lb), start), method="SLSQP",
+                     bounds=[(0, 1)] * len(lb), constraints=cons, options={"maxiter": 300, "ftol": 1e-10})
+        z = np.clip(r.x, 0, 1)
+        if achieved(amt(z)) < target:
+            for _ in range(300):
+                z = np.minimum(z * 1.003 + 1e-4, 1)
+                if achieved(amt(z)) >= target:
+                    break
+        if achieved(amt(z)) >= target and (best is None or amt(z).sum() < best.sum()):
+            best = amt(z)
+    return (best, True) if best is not None else (ub.copy(), False)
+
+
+def _max_visits(mean_val, lb: np.ndarray, ub: np.ndarray, budget: float) -> np.ndarray:
+    """lb ≤ 週額 ≤ ub、週額の合計 = budget で、増分（サンプルの平均）が最大の配分。"""
+    if budget <= lb.sum() + 1e-9:
+        return lb.copy()
+    budget = min(budget, float(ub.sum()))
+    sc = max(budget, 1.0)
+    x0 = lb + (ub - lb) * (budget - lb.sum()) / max((ub - lb).sum(), 1e-9)
+    norm = max(abs(mean_val(x0)), 1e-9)
+    r = minimize(lambda z: -mean_val(z * sc) / norm, x0 / sc, method="SLSQP",
+                 bounds=list(zip(lb / sc, ub / sc)),
+                 constraints=[{"type": "eq", "fun": lambda z: z.sum() - budget / sc}],
+                 options={"maxiter": 300, "ftol": 1e-10})
+    x = np.clip(r.x * sc, lb, ub)
+    return x if mean_val(x) >= mean_val(x0) else x0
+
+
+def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: pd.DataFrame, *,
+                      period: tuple[str, str], total_target: float, ad_share: float, channels: list[str],
+                      tv_channel: str | None = None, tv_mode: str = "constant", tv_series: pd.DataFrame | None = None,
+                      tv_min: float = 0.0, cpu: dict | None = None, cap: float = 1.5, caps: dict | None = None,
+                      probability: float = 0.5, c_point: str = "third", n_draws: int = 300, name: str = "") -> dict:
+    """1 車種分の 2 パターンの試算（全媒体を目標期間の全週に毎週同じ額。期間より前の出稿は 0）。
+
+    A. ROI 最大: 媒体ごとに ROI 最大の水準の週次出稿（TV は tv_min 以上）→ 取れる来場と予算
+    A2. 全体最適: A と同じ予算を、来場が最大になるよう媒体間で配分し直した場合
+    B. 目標達成: 広告で取る目標（全体目標 × 広告比率）を、達成確率 probability の水準で満たす最小の予算と配分
+       （TV は tv_min 以上。ROI は A より下がり得る）
+
+    tv_mode="plan": TV はプランの週次 GRP で固定（tv_series）し、TV 以外だけを上のように扱う。
+    cpu: {媒体: 1 単位あたりの費用}（TV の 1 GRP あたりの円など。省略時は推定データの実績）。
+    週額の上限 = 過去の最大の週次出稿量 × cap（caps で媒体ごとに金額で指定も可）。"""
+    if not 0 < ad_share <= 1:
+        raise ValueError(f"広告比率は 0〜1 で指定してください（入力: {ad_share}）")
+    tv_mode = {"固定": "plan", "プラン": "plan", "一定": "constant"}.get(tv_mode, tv_mode)
+    opt_ch = list(channels)
+    if tv_channel and tv_mode == "constant" and tv_channel not in opt_ch:
+        opt_ch = [tv_channel] + opt_ch
+    if tv_channel and tv_mode == "plan":
+        opt_ch = [c for c in opt_ch if c != tv_channel]
+    unknown = [c for c in opt_ch + ([tv_channel] if tv_channel else []) if c not in md.channel_names]
+    if unknown:
+        raise ValueError(f"媒体名がありません: {unknown}。媒体: {md.channel_names}")
+    a, b = pd.Timestamp(period[0]), pd.Timestamp(period[1])
+    weeks = pd.date_range(a, b, freq="7D")
+    if not len(weeks):
+        raise ValueError(f"目標期間が空です: {period}")
+    n = len(weeks)
+    p = _draw_params(mmm, posterior, n_draws)
+    D = len(p["beta"])
+    ad_target = float(total_target) * float(ad_share)
+    q = 1 - float(probability)
+    cpu = cpu or {}
+    caps = caps or {}
+
+    # TV をプランで固定する場合
+    fixed = np.zeros(D)
+    fixed_row = None
+    if tv_channel and tv_mode == "plan" and tv_series is not None and len(tv_series):
+        it = md.channel_names.index(tv_channel)
+        s = tv_series.sort_values("date").reset_index(drop=True)
+        s = s[s["date"] <= b]
+        nz = np.flatnonzero(s["value"].to_numpy() > 0)
+        grp = cost = 0.0
+        if len(nz):
+            s = s.iloc[nz[0]:].reset_index(drop=True)
+            e = channel_series_draws(md, mmm, p, it, s["value"].to_numpy())
+            m = ((s["date"] >= a) & (s["date"] <= b)).to_numpy()
+            fixed = e[:, m].sum(axis=1)
+            grp = float(s.loc[m, "value"].sum())
+            cost = grp * float(cpu.get(tv_channel) or md.cpu[it])
+        fixed_row = {"媒体": tv_channel, "扱い": "プランで固定", "週次出稿量": np.nan, "単位": md.units[it] or "円",
+                     "週次出稿額": np.nan, "期間の出稿額": cost, "期間の出稿量": grp,
+                     "増分来場（期間内）": float(np.median(fixed))}
+
+    idx = [md.channel_names.index(c) for c in opt_ch]
+    cpu_v = np.array([float(cpu.get(c) or md.cpu[i]) for c, i in zip(opt_ch, idx)])
+    lv = roi_levels(md, zones, opt_ch, c_point)
+    ub = np.array([float(caps.get(c, cap * float(md.spend[:, i].max()) * cv))
+                   for c, i, cv in zip(opt_ch, idx, cpu_v)])
+    lb = np.zeros(len(idx))
+    if tv_channel in opt_ch:
+        k = opt_ch.index(tv_channel)
+        lb[k] = float(tv_min) * cpu_v[k]
+        ub[k] = max(ub[k], lb[k])
+    roi_amt = np.array([lv[c][0] for c in opt_ch]) * cpu_v
+    roi_amt = np.clip(np.maximum(roi_amt, lb), 0, ub)
+    f = _const_model(md, mmm, p, idx, cpu_v, n)
+
+    def total(amts):
+        return fixed + (np.sum(f(amts), axis=0) if len(idx) else 0.0)
+
+    def achieved(amts):
+        return float(np.quantile(total(amts), q))
+
+    def mean_val(amts):
+        return float(total(amts).mean())
+
+    def pattern(key, label, amts, feasible=True):
+        per = f(amts) if len(idx) else []
+        draws = total(amts)
+        rows = [dict(fixed_row)] if fixed_row else []
+        for k, c in enumerate(opt_ch):
+            i = idx[k]
+            unit = md.units[i] or "円"
+            rows.append({"媒体": c, "扱い": lv[c][1] if key == "A" else ("TV最低" if c == tv_channel and
+                                                                           amts[k] <= lb[k] + 1e-6 and lb[k] > 0
+                                                                           else "最適化"),
+                         "週次出稿量": float(amts[k] / cpu_v[k]), "単位": unit, "週次出稿額": float(amts[k]),
+                         "期間の出稿額": float(amts[k] * n), "期間の出稿量": float(amts[k] / cpu_v[k] * n),
+                         "増分来場（期間内）": float(np.median(per[k]))})
+        t = pd.DataFrame(rows)
+        budget = float(t["期間の出稿額"].sum())
+        med = float(np.median(draws))
+        return {"key": key, "label": label, "table": t, "budget": budget, "ad_visits": med,
+                "total_visits": med / float(ad_share), "prob_target_met": float((draws >= ad_target).mean()),
+                "visits_per_million": med / budget * 1e6 if budget > 0 else np.nan,
+                "cost_per_visit": budget / med if med > 0 else np.nan, "feasible": bool(feasible)}
+
+    pa = pattern("A", "ROI最大（媒体ごと）", roi_amt)
+    re_amt = _max_visits(mean_val, lb, ub, float(roi_amt.sum())) if len(idx) > 1 else roi_amt
+    pa2 = pattern("A2", "ROI最大の予算を全体最適で配分", re_amt)
+    if len(idx):
+        b_amt, ok = _min_budget(achieved, lb, ub, ad_target)
+    else:
+        b_amt, ok = np.zeros(0), achieved(np.zeros(0)) >= ad_target
+    if not ok:
+        log.warning("%s: 上限まで出稿しても目標に届きません", name)
+    pb = pattern("B", "目標達成（最小の予算）", b_amt, ok)
+    return {"name": name, "period_start": a, "period_end": b, "weeks": n, "total_target": float(total_target),
+            "ad_share": float(ad_share), "ad_target": ad_target, "probability": float(probability),
+            "tv_mode": tv_mode if tv_channel else "", "tv_min": float(tv_min), "cap": cap, "c_point": c_point,
+            "patterns": [pa, pa2, pb], "feasible": bool(ok),
+            "max_achievable": achieved(ub) if len(idx) else achieved(np.zeros(0)), "n_train": int(len(md.y))}

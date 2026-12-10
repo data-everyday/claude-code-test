@@ -1364,3 +1364,87 @@ def test_roi_optimal_simulation(tmp_path):
         assert d["weekly_activity"].iloc[0] == pytest.approx(float(z.loc[z["channel"] == ch, "max_roi"].iloc[0]))
         c = d["contribution"].to_numpy()
         assert c[-1] >= c[0] and abs(c[-1] - c[-2]) <= 0.02 * max(c[-1], 1e-9)  # 終盤はほぼ一定
+
+
+def test_shift_scenarios(tmp_path):
+    """TV 減額分の振替: 振替額 = TV の差 × 単価、同じ週/均等/最適で同額、最適 ≥ 均等、CLI とレポート。"""
+    from mmm.__main__ import main
+    from mmm.pipeline import run
+    from mmm.scenario import load_posterior
+    from mmm.shift import add_shift, compare_scenarios, load_scenarios
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    md = build_model_data(validate_dataframe(pd.read_csv(tmp_path / "d.csv"), cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    post = load_posterior(cfg.output_dir / "posterior.nc")
+    weeks = pd.date_range(pd.Timestamp(md.dates.max()) + pd.Timedelta(days=7), periods=12, freq="7D")
+    cur = [300] * 6 + [0] * 6
+    red = [200] * 6 + [0] * 6
+    pd.DataFrame({"週": weeks.strftime("%y/%m/%d"), "現行:tv": cur, "減額:tv": red,
+                  "減額:search": ["1,000"] * 12}).to_csv(tmp_path / "sc.csv", index=False)
+    scen = load_scenarios(tmp_path / "sc.csv")
+    assert set(scen) == {"現行", "減額"} and list(scen["減額"].columns) == ["tv", "search"]
+    names = []
+    for mode in ("same_weeks", "even", "optimal"):
+        nm, amt = add_shift(scen, md, base="現行", reduced="減額", from_ch="tv", to_ch="search", mode=mode,
+                            cpu={"tv": 10.0}, mmm=mmm, posterior=post, n_draws=60)
+        assert amt == pytest.approx(100 * 6 * 10.0)
+        assert scen[nm]["search"].sum() == pytest.approx(1000 * 12 + amt)  # search は金額のチャネル
+        names.append(nm)
+    res = compare_scenarios(md, mmm, post, scen, base="現行", cpu={"tv": 10.0}, n_draws=120)
+    s = res["summary"].set_index("シナリオ")
+    assert s.loc["現行", "基準との差"] == 0
+    assert s.loc[names[2], "増分来場（期間内）"] >= s.loc[names[1], "増分来場（期間内）"] * 0.99
+    w = res["weekly"]
+    assert w["現行"].sum() == pytest.approx(s.loc["現行", "増分来場（期間内）"], rel=1e-6)
+    assert main(["shift", "--config", str(path), "--scenarios", str(tmp_path / "sc.csv"), "--reduced", "減額",
+                 "--to-ch", "search", "--cpu", "tv=10", "--model-label", "CX-5"]) == 0
+    assert (cfg.output_dir / "shift.html").exists() and "留意事項" in (cfg.output_dir / "shift.html").read_text()
+    with pytest.raises(ValueError, match="媒体名"):
+        pd.DataFrame({"週": weeks.strftime("%Y-%m-%d"), "x:ooh": 1}).to_csv(tmp_path / "bad.csv", index=False)
+        compare_scenarios(md, mmm, post, load_scenarios(tmp_path / "bad.csv"), n_draws=20)
+
+
+def test_budget_two_patterns(tmp_path):
+    """2 パターン: A = ROI 最大の水準、A' は同じ予算で来場 ≥ A、B は目標を満たす最小予算（TV は最低 GRP 以上）。"""
+    from types import SimpleNamespace
+
+    from mmm.__main__ import main
+    from mmm.analysis import efficiency_zones
+    from mmm.mixplan import plan_two_patterns
+    from mmm.pipeline import run
+    from mmm.scenario import load_posterior
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    md = build_model_data(validate_dataframe(pd.read_csv(tmp_path / "d.csv"), cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    post = load_posterior(cfg.output_dir / "posterior.nc")
+    z = efficiency_zones(md, mmm, SimpleNamespace(posterior=post))
+    per = ("2030-01-07", "2030-06-24")
+    kw = dict(period=per, ad_share=0.2, channels=["search", "social"], tv_channel="tv", tv_min=50.0, n_draws=120)
+    r0 = plan_two_patterns(md, mmm, post, z, total_target=1.0, **kw)
+    A, A2, B = r0["patterns"]
+    assert A2["budget"] == pytest.approx(A["budget"], rel=1e-4) and A2["ad_visits"] >= A["ad_visits"] * 0.98
+    tA = A["table"].set_index("媒体")
+    assert tA.loc["tv", "週次出稿量"] >= 50 - 1e-6
+    tgt = A["ad_visits"] * 1.5
+    r = plan_two_patterns(md, mmm, post, z, total_target=tgt / 0.2, **kw)
+    B = r["patterns"][2]
+    if r["feasible"]:
+        assert B["ad_visits"] >= tgt * 0.99 and B["budget"] > A["budget"]
+        assert B["visits_per_million"] <= A2["visits_per_million"] * 1.02  # 目標達成は効率が落ちる
+    assert B["table"].set_index("媒体").loc["tv", "週次出稿量"] >= 50 - 1e-6
+    pd.DataFrame({"車種": ["X"], "開始": [per[0]], "終了": [per[1]], "全体目標": [tgt / 0.2],
+                  "TV最低GRP": [30], "TV単価": ["12"]}).to_csv(tmp_path / "tg.csv", index=False)
+    assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg.csv"), "--patterns",
+                 "--channels", "search,social", "--model-label", "CX-5"]) == 0
+    sm = pd.read_csv(cfg.output_dir / "budget_patterns_summary.csv")
+    assert len(sm) == 3 and (cfg.output_dir / "budget_patterns.html").exists()
+    al = pd.read_csv(cfg.output_dir / "budget_patterns_allocation.csv")
+    tv = al[(al["媒体"] == "tv")]
+    assert list(tv["週次出稿額"]) == pytest.approx(list(tv["週次出稿量"] * 12))
+    assert (tv["週次出稿量"] >= 30 - 1e-6).all()

@@ -89,3 +89,108 @@ def build_mix_report(path, *, cfg, results: list[dict]) -> None:
 </main></body></html>"""
     with open(path, "w", encoding="utf-8") as f:
         f.write(page)
+
+
+def fig_two(results: list[dict]) -> str:
+    """車種 × パターンごとの予算（媒体の積み上げ）と、取れる来場。"""
+    labels, tables, visits = [], [], []
+    for r in results:
+        for pt in r["patterns"]:
+            labels.append(f"{r['name']} / {pt['key']}")
+            tables.append(pt["table"].set_index("媒体")["期間の出稿額"])
+            visits.append(pt["ad_visits"])
+    chans = []
+    for t in tables:
+        for c in t.index:
+            if c not in chans:
+                chans.append(c)
+    mx = max([float(t.sum()) for t in tables] + [0.0])
+    div, ulab = (1e8, "100M JPY") if mx >= 1e8 else ((1e4, "10K JPY") if mx >= 1e4 else (1.0, "JPY"))
+    fig, ax = plt.subplots(figsize=(8.5, 0.5 * len(labels) + 1.8))
+    left = np.zeros(len(labels))
+    for j, c in enumerate(chans):
+        vals = np.array([float(t.get(c, 0) or 0) for t in tables]) / div
+        ax.barh(labels, vals, left=left, color=PALETTE[j % len(PALETTE)], label=c)
+        left += vals
+    for k, (v, vis) in enumerate(zip(left, visits)):
+        ax.text(v, k, f" {v:,.2f}  ({vis:,.0f} visits)", va="center", fontsize=8)
+    ax.invert_yaxis()
+    ax.set_xlabel(f"budget in the target period ({ulab})")
+    ax.set_xlim(0, max(left.max() * 1.35, 1e-9))
+    ax.legend(fontsize=8, frameon=False, ncol=min(len(chans), 6), loc="upper center",
+              bbox_to_anchor=(0.5, -0.08 - 0.15 / max(len(labels), 1) * 4))
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    return _img(fig)
+
+
+def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -> None:
+    from .shift_report import caveat_html
+
+    U = html.escape(cfg.kpi_unit)
+    summ = []
+    for r in results:
+        pa = r["patterns"][0]
+        for pt in r["patterns"]:
+            summ.append({
+                "車種": r["name"], "パターン": f"{pt['key']}. {pt['label']}",
+                "目標期間": f"{r['period_start']:%Y-%m-%d}〜{r['period_end']:%Y-%m-%d}（{r['weeks']}週）",
+                "広告で取る目標": r["ad_target"], "予算（期間）": pt["budget"], "見込みの広告による来場": pt["ad_visits"],
+                "全体の見込み（÷広告比率）": pt["total_visits"], "目標を達成する確率": pt["prob_target_met"],
+                "100万円あたりの来場": pt["visits_per_million"], "1来場あたりの費用": pt["cost_per_visit"],
+                "ROI（Aとの比）": (pt["visits_per_million"] / pa["visits_per_million"]
+                                 if pa["visits_per_million"] and np.isfinite(pa["visits_per_million"]) else np.nan),
+            })
+    summ = pd.DataFrame(summ)
+    fmt = {c: "{:,.0f}" for c in ["広告で取る目標", "予算（期間）", "見込みの広告による来場", "全体の見込み（÷広告比率）",
+                                   "1来場あたりの費用"]}
+    fmt.update({"目標を達成する確率": "{:.0%}", "100万円あたりの来場": "{:,.2f}", "ROI（Aとの比）": "{:.0%}"})
+    blocks = []
+    for r in results:
+        blocks.append(f'<h3>{html.escape(r["name"])}</h3><p class="muted">広告で取る目標 {r["ad_target"]:,.0f}{U}'
+                      f'（全体目標 {r["total_target"]:,.0f} × 広告比率 {r["ad_share"]:.0%}）</p>')
+        if not r["feasible"]:
+            blocks.append(f'<div class="warn">⚠ 全媒体を上限（過去の最大の週次出稿 × {r["cap"]:g} 倍）まで出稿しても届きません'
+                          f'（上限で取れる見込み {r["max_achievable"]:,.0f}{U}）。B は上限まで出した場合です。</div>')
+        for pt in r["patterns"]:
+            t = pt["table"].copy()
+            for c, f_ in {"週次出稿量": "{:,.1f}", "週次出稿額": "{:,.0f}", "期間の出稿額": "{:,.0f}",
+                          "期間の出稿量": "{:,.0f}", "増分来場（期間内）": "{:,.1f}"}.items():
+                t[c] = [f_.format(v) if pd.notna(v) else "" for v in t[c]]
+            blocks.append(f'<h4>{pt["key"]}. {html.escape(pt["label"])}：予算 {jp_num(pt["budget"])}円 → '
+                          f'広告による来場 {pt["ad_visits"]:,.0f}{U}（全体 {pt["total_visits"]:,.0f}{U}、'
+                          f'目標達成の確率 {pt["prob_target_met"]:.0%}）</h4><div class="scroll">{_table(t)}</div>')
+    r0 = results[0] if results else {}
+    tv_txt = ""
+    if r0.get("tv_mode") == "plan":
+        tv_txt = "TV はプランの週次 GRP で固定し、TV 以外の媒体だけを配分しています。"
+    elif r0.get("tv_mode") == "constant":
+        tv_txt = (f"TV も毎週一定の GRP とし、ゼロにならないよう週 {r0.get('tv_min', 0):,.0f} GRP 以上としています"
+                  f"（実施回数・期間などの実務条件が決まったら更新）。")
+    page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FY Budget Two Patterns</title><style>{CSS}</style></head><body><main>
+<h1>目標来場に対する予算の試算（ROI 最大／目標達成の 2 パターン）</h1>
+<p class="muted">生成日時 {datetime.now():%Y-%m-%d %H:%M} ／ KPI {html.escape(cfg.kpi_name)}</p>
+{caveat_html(model_label, r0.get('n_train', 0))}
+<p class="muted"><b>考え方</b>：全媒体を目標期間の全週に毎週同じ額で出稿する前提（初回の試算。キャンペーン期間・予算が確定したら更新）。
+期間より前の出稿は 0 とし、持ち越しは期間の中で積み上がります。{tv_txt}
+<br><b>A. ROI 最大</b>：媒体ごとに、平均 ROI（来場 ÷ 出稿）が最大になる週次出稿（S 字の媒体）。C 字の媒体は ROI 最大が出稿 0 になるため、
+{'最大効果の 1/3 に達する出稿（効率が大きく鈍化しない範囲の目安）' if r0.get('c_point', 'third') == 'third' else '0'} としています。
+効率を重視した場合に取れる来場と予算です。
+<br><b>A2. 全体最適</b>：A と同じ予算を、来場が最大になるよう媒体間で配分し直した場合（媒体ごとの最適点ではなく、媒体間の比較を含む配分）。
+<br><b>B. 目標達成</b>：広告で取る目標（全体目標 × 広告比率）を、達成確率 {r0.get('probability', 0.5):.0%} の水準で満たす最小の予算と配分。
+目標が A の来場より大きいと、効率の落ちる水準まで出稿を増やすため、<b>ROI（100 万円あたりの来場）は A より下がります</b>。
+目標の達成を保証するものではありません。
+<br>週額の上限は、過去の最大の週次出稿 × {r0.get('cap', 1.5):g} 倍（それ以上は実績の範囲外の外挿になるため）。
+TV の金額は GRP × 1 GRP あたりの費用（指定がなければ推定データの実績）で換算した参考値です。</p>
+<h2>まとめ</h2>
+<div class="scroll">{_table(summ, fmt)}</div>
+<h2>予算の内訳と取れる来場</h2>
+{fig_two(results)}
+<h2>車種・パターン別の媒体配分</h2>
+{''.join(blocks)}
+<p class="muted">「増分来場（期間内）」は推定の中央値で、媒体の値を足しても合計とは一致しない場合があります。</p>
+</main></body></html>"""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)
