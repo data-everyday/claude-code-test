@@ -589,7 +589,8 @@ def _plan_effects_multi(cfg, args, md, mmm, posterior, value_cols: list[str]) ->
                              weekly=args.weekly)
         if not args.with_interval:
             res = drop_intervals(res)
-        safe = _re.sub(r"[^0-9A-Za-z_\-]+", "_", col)
+        from .plan_effects import file_stem
+        safe = file_stem(col)
         res.to_csv(out_dir / f"plan_effects_{args.channel}_{safe}.csv", index=False, encoding="utf-8-sig")
         build_plan_report(out_dir / f"plan_effects_{args.channel}_{safe}.html", cfg=cfg, res=res)
         unit = res.attrs["unit"]

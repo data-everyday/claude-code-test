@@ -227,7 +227,7 @@ def _optimal_weeks(md, mmm, posterior, reduced_df, ch, grid, in_p, eval_m, total
 
 def compare_scenarios(md: ModelData, mmm: BayesianMMM, posterior: dict, scen: dict[str, pd.DataFrame], *,
                       base: str | None = None, period: tuple[str, str] | None = None, history: bool = True,
-                      cpu: dict | None = None, n_draws: int = 500) -> dict:
+                      cpu: dict | None = None, n_draws: int = 1000) -> dict:
     """シナリオごとの評価期間内の増分来場（持ち越し込み）を比べる。
 
     history=True: シナリオの最初の週より前に推定データの実績の出稿を入れ、飽和の位置に反映する。

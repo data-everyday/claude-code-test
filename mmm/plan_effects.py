@@ -36,6 +36,11 @@ def _clean_num(col: pd.Series) -> pd.Series:
     return col.astype(str).str.replace(_MONEY, "", regex=True)
 
 
+def file_stem(col: str) -> str:
+    """列名 → ファイル名に使える文字列（日本語はそのまま。/ : * ? " < > | と空白は _）。"""
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", str(col).strip()).strip("_") or "col"
+
+
 _DRAWS: dict = {}  # plan_effects の結果ごとの事後サンプル（小計の区間計算用。id(DataFrame) → {列名: (D, T)}）
 
 
