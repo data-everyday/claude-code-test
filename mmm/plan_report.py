@@ -31,12 +31,12 @@ def fig_plan(res: pd.DataFrame, unit: str) -> str:
     is_plan = (d["区分"] == "予定").to_numpy() if "区分" in d else np.zeros(len(d), bool)
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 6.4), sharex=True, gridspec_kw={"height_ratios": [1, 2]})
     ax1.bar(x, d[f"出稿量（{unit}）"], width=5, color=np.where(is_plan, PLAN_COLOR, ACTUAL_COLOR))
-    ax1.set_ylabel(f"weekly {unit}", fontsize=8)
+    ax1.set_ylabel(f"weekly {'JPY' if unit == '円' else unit}", fontsize=8)
     if is_plan.any() and (~is_plan).any():
         from matplotlib.patches import Patch
         ax1.legend(handles=[Patch(color=ACTUAL_COLOR, label="actual period"), Patch(color=PLAN_COLOR, label="planned")],
                    fontsize=8, frameon=False, loc="upper right")
-    ax2.bar(x, d[C3], width=5, color="#b8c4d9", label="(3) long-run effect of the week's GRP")
+    ax2.bar(x, d[C3], width=5, color="#b8c4d9", label="(3) long-run effect of the week's spend")
     if f"{C2}_下限" in d:
         ax2.fill_between(x, d[f"{C2}_下限"], d[f"{C2}_上限"], color=ACTUAL_COLOR, alpha=0.12, lw=0,
                          label=f"(2) {interval_label()} interval")
@@ -125,7 +125,7 @@ def build_plan_report(path, *, cfg, res: pd.DataFrame) -> None:
     fmt = {c: "{:,.1f}" for c in table.columns if c not in ("区分", "週の初日", "差")}
     page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>GRP Plan Effects</title><style>{CSS}</style></head><body><main>
+<title>Plan Effects</title><style>{CSS}</style></head><body><main>
 <h1>出稿プランの週次効果（{html.escape(title)}）</h1>
 {"" if res.attrs.get("compared", True) else '<div class="warn">この系列はモデルの推定に使ったデータとは別の系列です。'
  + html.escape(ch) + ' のモデル（持ち越し・飽和）をそのまま当てはめて計算しています（効果は同じという仮定）。</div>'}

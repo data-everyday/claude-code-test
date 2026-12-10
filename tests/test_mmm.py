@@ -1448,3 +1448,17 @@ def test_budget_two_patterns(tmp_path):
     tv = al[(al["媒体"] == "tv")]
     assert list(tv["週次出稿額"]) == pytest.approx(list(tv["週次出稿量"] * 12))
     assert (tv["週次出稿量"] >= 30 - 1e-6).all()
+
+
+def test_parse_plan_money_without_header():
+    """見出しなしの縦長（日付<タブ>¥金額）と、¥・円・カンマ付きの金額を読める（YouTube のプランなど）。"""
+    from mmm.plan_effects import parse_any_plan
+
+    txt = "2026/11/9\t¥1,200,000\n2026/11/16\t¥2,800,000\n2026/11/23\t4,930,967.74円\n2026/11/30\t0\n"
+    d, kind = parse_any_plan(txt, "youtube")
+    assert kind == "series" and len(d) == 4
+    assert d["value"].tolist() == pytest.approx([1_200_000, 2_800_000, 4_930_967.74, 0])
+    d2, k2 = parse_any_plan("week_start\tyoutube\n" + txt, "youtube")
+    assert k2 == "series" and d2["value"].sum() == pytest.approx(d["value"].sum())
+    d3, k3 = parse_any_plan("26/11/09\t26/11/16\n100\t200\n", None)  # 横 2 行は従来どおり
+    assert k3 == "plan" and d3["value"].tolist() == [100, 200]

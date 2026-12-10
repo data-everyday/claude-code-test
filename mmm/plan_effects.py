@@ -28,6 +28,14 @@ from .model import BayesianMMM, adstock_weights_np
 from .transforms import hill_np
 
 
+_MONEY = re.compile(r"[,，¥￥円\s]")
+
+
+def _clean_num(col: pd.Series) -> pd.Series:
+    """数値の列の文字列から、桁区切りのカンマ・¥・円・空白を除く（金額の列を貼り付けた場合）。"""
+    return col.astype(str).str.replace(_MONEY, "", regex=True)
+
+
 _DRAWS: dict = {}  # plan_effects の結果ごとの事後サンプル（小計の区間計算用。id(DataFrame) → {列名: (D, T)}）
 
 
@@ -50,7 +58,7 @@ def parse_weekly_plan(text: str) -> pd.DataFrame:
         return pd.Timestamp(year=y, month=mo, day=d)
 
     def to_num(s: str) -> float:
-        s = s.strip().replace(",", "").replace("，", "")
+        s = _MONEY.sub("", s)
         return float(s) if s not in ("", "-") else 0.0
 
     text = (text or "").strip().replace("＝", "=")
@@ -256,8 +264,7 @@ def parse_weekly_table(text: str, value_col: str | None = None) -> pd.DataFrame:
     if dates.isna().any():
         bad = df.iloc[:, 0][dates.isna()].tolist()[:3]
         raise ValueError(f"1 列目に日付として読めない行があります: {bad}")
-    vals = pd.to_numeric(df[col].fillna("").str.replace(",", "").str.strip().replace({"": "0", "-": "0"}),
-                         errors="coerce")
+    vals = pd.to_numeric(_clean_num(df[col].fillna("")).replace({"": "0", "-": "0"}), errors="coerce")
     if vals.isna().any():
         raise ValueError(f"列「{col}」に数値として読めない値があります")
     out = pd.DataFrame({"date": dates, "value": vals.astype(float)}).sort_values("date").reset_index(drop=True)
@@ -273,7 +280,16 @@ def parse_any_plan(text: str, value_col: str | None = None) -> tuple[pd.DataFram
     lines = [ln for ln in (text or "").strip("\n").splitlines() if ln.strip()]
     if not lines:
         raise ValueError("出稿プランが空です")
-    first = re.split(r"\t|\s{2,}", lines[0].strip())[0]
+    toks = [t for t in re.split(r"\t|\s{2,}", lines[0].strip()) if t.strip()]
+    first = toks[0]
+    if "=" not in text and _is_date(first) and len(lines) > 2 and len(toks) == 2 and not _is_date(toks[1]):
+        # 見出しなしの縦長（1 列目 = 週の初日、2 列目 = 値）
+        rows = [re.split(r"\t|\s{2,}", ln.strip()) for ln in lines]
+        if any(len(r) != 2 for r in rows):
+            raise ValueError("見出しなしの縦長の表は、各行を「週の初日<タブ>値」の 2 列にしてください")
+        name = (value_col or "").strip() or "value"
+        body = "\n".join(f"{a.strip()}\t{b.strip()}" for a, b in rows)
+        return parse_weekly_table(f"week_start\t{name}\n{body}", name), "series"
     if "=" in text or _is_date(first):
         return parse_weekly_plan(text), "plan"
     return parse_weekly_table(text, value_col), "series"
@@ -441,7 +457,7 @@ def load_plan_file(path, value_col: str | None = None, date_col: str | None = No
         raise ValueError(f"列「{dc}」に日付として読める値がありません")
     col = raw.loc[keep, vc]
     blank = col.isna() | col.astype(str).str.strip().isin(["", "-", "nan", "None", "<NA>"])
-    vals = pd.to_numeric(col.where(~blank, 0).astype(str).str.replace(",", "").str.strip(), errors="coerce")
+    vals = pd.to_numeric(_clean_num(col.where(~blank, 0)), errors="coerce")
     if vals.isna().any():
         raise ValueError(f"列「{vc}」に数値として読めない値があります")
     out = pd.DataFrame({"date": dates[keep].dt.normalize(), "value": vals.astype(float)})
