@@ -133,6 +133,9 @@ def build_shift_report(path, *, cfg, md, mmm, posterior, res: dict, model_label:
     hist = ("増分来場は、シナリオの出稿による分です（シナリオの最初の週より前の実績の出稿は、飽和の位置には反映しますが、"
             "実績の出稿そのものの持ち越し分は含めていません）。"
             if res["history"] else "シナリオの最初の週より前の出稿は 0 としています（出稿プランの週次効果の ② の合計と同じ計算です）。")
+    grp_note = ("GRP の媒体の出稿額は GRP × 1 GRP あたりの費用（指定がなければ推定データの実績）で換算しています"
+                "（来場の数値には影響しません）。"
+                if any(md.units[md.channel_names.index(c)] for c in res["channels"]) else "")
     page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Plan Scenario Comparison</title><style>{CSS}</style></head><body><main>
@@ -144,7 +147,7 @@ def build_shift_report(path, *, cfg, md, mmm, posterior, res: dict, model_label:
 推定のサンプルごとに計算し、中央値を表示しています。{hist}
 「基準との差」は同じサンプル同士の差の中央値、「基準より多い確率」はその差がプラスになるサンプルの割合です。
 シナリオに入れていない媒体は計算に入れていません（入れた媒体の増分だけを比べています）。
-出稿額は GRP × 1 GRP あたりの費用（指定がなければ推定データの実績）で換算しています。{html.escape(shift_note)}</p>
+{grp_note}{html.escape(shift_note)}</p>
 <h2>まとめ</h2>
 <div class="scroll">{_table(summ, fmt)}</div>
 <h2>週ごとの増分来場</h2>

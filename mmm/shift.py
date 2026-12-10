@@ -44,7 +44,9 @@ def _read_any(path, sheet=None) -> pd.DataFrame:
 
 
 def _to_num(s: pd.Series) -> pd.Series:
-    return pd.to_numeric(s.astype(str).str.replace(",", "").str.strip().replace({"": "0", "-": "0", "nan": "0"}),
+    from .plan_effects import _clean_num
+
+    return pd.to_numeric(_clean_num(s).replace({"": "0", "-": "0", "nan": "0", "None": "0"}),
                          errors="raise").fillna(0.0)
 
 
@@ -53,7 +55,8 @@ def scenarios_from_frame(raw: pd.DataFrame, date_col: str | None = None,
     """表 → {シナリオ名: DataFrame(index=週の初日, columns=媒体)}。
 
     列名は「シナリオ名:媒体」（例: 現行:tv, 減額:tv, 減額:youtube）。「:」のない列は、sheet_name があれば
-    そのシナリオの媒体、なければすべてのシナリオ共通の媒体として扱う。空欄は 0。"""
+    そのシナリオの媒体、なければすべてのシナリオ共通の媒体として扱う（「:」の列がなければ 1 つのシナリオ「プラン」）。
+    金額の ¥・円・カンマは読める。空欄は 0。"""
     raw = raw.copy()
     raw.columns = [str(c).strip() for c in raw.columns]
     dc = (date_col or "").strip() or raw.columns[0]
@@ -77,8 +80,10 @@ def scenarios_from_frame(raw: pd.DataFrame, date_col: str | None = None,
             scen.setdefault(sheet_name, {})[c] = v
         else:
             common[c] = v
+    if not scen and common:  # 列名が媒体名だけ（例: 週, youtube）なら、1 つのシナリオ「プラン」
+        scen = {"プラン": {}}
     if not scen:
-        raise ValueError("シナリオの列がありません。列名を「シナリオ名:媒体」（例: 現行:tv, 減額:tv, 減額:youtube）にしてください")
+        raise ValueError("出稿の列がありません。列名を媒体名（例: youtube）か「シナリオ名:媒体」（例: 現行:youtube）にしてください")
     out = {}
     for name, cols in scen.items():
         df = pd.DataFrame({**common, **cols}).sort_index()

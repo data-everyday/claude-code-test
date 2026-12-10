@@ -1386,6 +1386,9 @@ def test_shift_scenarios(tmp_path):
                   "減額:search": ["1,000"] * 12}).to_csv(tmp_path / "sc.csv", index=False)
     scen = load_scenarios(tmp_path / "sc.csv")
     assert set(scen) == {"現行", "減額"} and list(scen["減額"].columns) == ["tv", "search"]
+    from mmm.shift import scenarios_from_frame
+    one = scenarios_from_frame(pd.DataFrame({"週": ["2026/11/9", "2026/11/16"], "youtube": ["¥1,200,000", "0"]}))
+    assert list(one) == ["プラン"] and one["プラン"]["youtube"].tolist() == [1_200_000, 0]
     names = []
     for mode in ("same_weeks", "even", "optimal"):
         nm, amt = add_shift(scen, md, base="現行", reduced="減額", from_ch="tv", to_ch="search", mode=mode,
