@@ -1329,6 +1329,7 @@ def test_mixplan_per_model(tmp_path):
     t = r1["table"].set_index("媒体")
     assert (t.loc[["search", "social"], "週次出稿額"] <= t.loc[["search", "social"], "週額の上限"] + 1e-6).all()
     assert t.loc[["search", "social"], "期間の出稿額"].sum() == pytest.approx(r1["digital_budget"])
+    assert t["増分来場（期間内）"].sum() == pytest.approx(r1["expected_ad_visits"], rel=1e-9)  # 媒体の和 = 全体
     far = plan_mix(md, mmm, post, period=per, total_target=1e9, ad_share=0.2, tv_channel="tv", tv_series=tvA,
                    channels=["search"], n_draws=80, name="A")
     assert not far["feasible"]
@@ -1444,6 +1445,8 @@ def test_budget_two_patterns(tmp_path):
     assert A2["budget"] == pytest.approx(A["budget"], rel=1e-4) and A2["ad_visits"] >= A["ad_visits"] * 0.98
     tA = A["table"].set_index("媒体")
     assert tA.loc["tv", "週次出稿量"] >= 50 - 1e-6
+    for P in (A, A2, B):  # 媒体の値を足すと、全体の増分（中央値）に一致する
+        assert P["table"]["増分来場（期間内）"].sum() == pytest.approx(P["ad_visits"], rel=1e-9)
     tgt = A["ad_visits"] * 1.5
     r = plan_two_patterns(md, mmm, post, z, total_target=tgt / 0.2, **kw)
     B = r["patterns"][2]

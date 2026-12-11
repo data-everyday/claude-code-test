@@ -45,6 +45,15 @@ def channel_series_draws(md: ModelData, mmm: BayesianMMM, p: dict, i: int, x: np
     return hill_np(ad[:, :, None], K[:, None], S[:, None])[:, :, 0] * beta[:, None] * md.y_scale
 
 
+def _split_total(parts: list) -> list[float]:
+    """媒体ごとの増分（サンプルごと）を、週の値と同じ方法で配分する（plan_effects._allocate）。
+    合計 = サンプルごとの合計の中央値、媒体の値 = 合計 × 媒体の平均の割合。媒体の値を足すと合計に一致する。"""
+    if not parts:
+        return []
+    from .plan_effects import _allocate
+    return [float(v) for v in _allocate(np.column_stack([np.asarray(x, dtype=float) for x in parts]))]
+
+
 def _cum_weights(mmm: BayesianMMM, p: dict, i: int, n: int) -> np.ndarray:
     """期間の最初から毎週同じ量を出したときの、t 週目に効いている量の割合（重みの累積）。(D, n)"""
     L = int(mmm.spec.lags[i])
@@ -138,11 +147,14 @@ def plan_mix(md: ModelData, mmm: BayesianMMM, posterior: dict, *, period: tuple[
 
     tot, per = digital_draws(amts)
     all_draws = tv_draws + tot
+    alloc = _split_total(([tv_draws] if tv_channel else []) + per)
+    if tv_channel:
+        tv_med, alloc = alloc[0], alloc[1:]
     rows = [{"媒体": tv_channel or "tv", "扱い": "プランで固定", "週次出稿額": np.nan, "期間の出稿額": tv_cost,
              "期間のGRP": tv_grp_in, "週額の上限": np.nan, "増分来場（期間内）": tv_med}] if tv_channel else []
     for k, c in enumerate(channels):
         rows.append({"媒体": c, "扱い": "最適化", "週次出稿額": float(amts[k]), "期間の出稿額": float(amts[k]) * n,
-                     "期間のGRP": np.nan, "週額の上限": float(ub[k]), "増分来場（期間内）": float(np.median(per[k]))})
+                     "期間のGRP": np.nan, "週額の上限": float(ub[k]), "増分来場（期間内）": float(alloc[k])})
     table = pd.DataFrame(rows)
     dig_budget = float(amts.sum() * n)
     exp_ad = float(np.median(all_draws))
@@ -377,7 +389,10 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     def pattern(key, label, amts, feasible=True):
         per = f(amts) if len(idx) else []
         draws = total(amts)
+        alloc = _split_total(([fixed] if fixed_row else []) + list(per))
         rows = [dict(fixed_row)] if fixed_row else []
+        if fixed_row:
+            rows[0]["増分来場（期間内）"], alloc = alloc[0], alloc[1:]
         for k, c in enumerate(opt_ch):
             i = idx[k]
             unit = md.units[i] or "円"
@@ -386,7 +401,7 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
                                                                            else "最適化"),
                          "週次出稿量": float(amts[k] / cpu_v[k]), "単位": unit, "週次出稿額": float(amts[k]),
                          "期間の出稿額": float(amts[k] * n), "期間の出稿量": float(amts[k] / cpu_v[k] * n),
-                         "増分来場（期間内）": float(np.median(per[k]))})
+                         "増分来場（期間内）": float(alloc[k])})
         t = pd.DataFrame(rows)
         budget = float(t["期間の出稿額"].sum())
         med = float(np.median(draws))

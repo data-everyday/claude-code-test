@@ -85,7 +85,7 @@ def build_mix_report(path, *, cfg, results: list[dict]) -> None:
 <h2>車種別の媒体配分</h2>
 {''.join(blocks)}
 <p class="muted">TV の予算は GRP × 1 GRP あたりの費用（推定データの実績から計算）で換算した参考値です。
-「増分来場（期間内）」は推定の中央値で、媒体の値を足しても合計の行とは一致しない場合があります。</p>
+「増分来場（期間内）」は、全体の推定の中央値を媒体ごとの平均の割合で配分した値です（媒体の値を足すと全体に一致します）。</p>
 </main></body></html>"""
     with open(path, "w", encoding="utf-8") as f:
         f.write(page)
@@ -190,7 +190,7 @@ TV の金額は GRP × 1 GRP あたりの費用（指定がなければ推定デ
 {fig_two(results)}
 <h2>車種・パターン別の媒体配分</h2>
 {''.join(blocks)}
-<p class="muted">「増分来場（期間内）」は推定の中央値で、媒体の値を足しても合計とは一致しない場合があります。</p>
+<p class="muted">「増分来場（期間内）」は、全体の推定の中央値を媒体ごとの平均の割合で配分した値です（媒体の値を足すと全体に一致します）。各媒体の値は、その媒体の出稿による期間内の増分（期間の最初から持ち越しを積み上げ、期間の最終週で打ち切り。YouTube の ② と同じ数え方）です。</p>
 </main></body></html>"""
     with open(path, "w", encoding="utf-8") as f:
         f.write(page)
