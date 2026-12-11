@@ -80,6 +80,8 @@ def fig_curve(md, params, i: int, zone: dict, points: dict[str, float]) -> str:
     ax.set_xlabel(f"weekly {md.channel_names[i]} ({unit})")
     ax.set_ylabel("incremental visits / week")
     ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    from .report import _apply_xstep
+    _apply_xstep(ax, md.channel_names[i])
     ax.spines[["top", "right"]].set_visible(False)
     if points:
         ax.legend(fontsize=8, frameon=False, loc="lower right")
@@ -110,6 +112,9 @@ def build_shift_report(path, *, cfg, md, mmm, posterior, res: dict, model_label:
         i = md.channel_names.index(ch)
         spend_figs += f"<h3>{html.escape(ch)}</h3>" + fig_spend(wk, names, ch, md.units[i] or "円")
     curves = ""
+    from .report import set_x_tick_step
+
+    set_x_tick_step(getattr(cfg, "x_tick_step", {}))
     fit = SimpleNamespace(posterior=posterior)
     zones = efficiency_zones(md, mmm, fit)
     in_p = (wk["week"] >= res["period_start"]) & (wk["week"] <= res["period_end"])

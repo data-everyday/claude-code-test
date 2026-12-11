@@ -106,7 +106,7 @@ def build_config(*, csv_path: str, date_column: str, target_column: str, channel
                  value_per_kpi: float = 0, gross_margin: float = 1.0,
                  cpa_lines: list[float] | None = None, cpa_lines_auto: bool = True, roi_per: float = 0,
                  saturation_table_step: str = "", train_start: str = "", train_end: str = "",
-                 roi_sim_start: str = "", roi_sim_weeks: int = 52,
+                 roi_sim_start: str = "", roi_sim_weeks: int = 52, x_tick_step: str = "",
                  delayed_peak_max: float = 0,
                  cpa_lines_per_channel: str = "", saturation_default: str = "auto",
                  saturation_per_channel: str = "", minimize_spend: bool = True,
@@ -185,6 +185,7 @@ def build_config(*, csv_path: str, date_column: str, target_column: str, channel
                    "roi_per": float(roi_per) if roi_per else None,
                    "roi_sim_start": (roi_sim_start or "").strip() or None, "roi_sim_weeks": int(roi_sim_weeks),
                    "saturation_table_step": {k: v for k, v in parse_kv(saturation_table_step).items() if v > 0},
+                   "x_tick_step": parse_amount_kv(x_tick_step),
                    "cpa_lines_per_channel": {e["name"]: [float(x) for x in e["periods"]]
                                              for e in parse_custom_events(cpa_lines_per_channel)}},
         "economics": ({"value_per_kpi": float(value_per_kpi), "gross_margin": float(gross_margin)}
@@ -254,7 +255,7 @@ def build_forecast_plan(*, weeks: int, grp_channel: str = "", grp_column: str = 
 
 
 # Colab ノートブックの版（ノートブック側の版がこれより古いと ① で注意を出す）
-NOTEBOOK_VERSIONS = {"cx5": "2026-12-10c"}
+NOTEBOOK_VERSIONS = {"cx5": "2026-12-11a"}
 
 
 def check_notebook_version(kind: str, version: str) -> str | None:
@@ -294,6 +295,19 @@ def channel_check(cfg_dict: dict, columns) -> tuple[pd.DataFrame, list[str]]:
                 warns.append(f"⚠ {c['name']}: 金額の列「{c['column']}」でモデル化します。GRP で推定する場合は、"
                              f"列名を「{twin}」、広告費列を「{c['column']}」にして ④ を再実行してください")
     return pd.DataFrame(rows), warns
+
+
+def parse_amount_kv(text: str) -> dict[str, float]:
+    """`youtube=1000万, tv=100` → {"youtube": 1e7, "tv": 100}（値は 1000万・1億 のような表記も可）。"""
+    out = {}
+    for item in [x.strip() for x in str(text or "").replace("、", ",").replace("＝", "=").split(",") if x.strip()]:
+        if "=" not in item:
+            raise ValueError(f"「媒体名=間隔」で入力してください（例: youtube=1000万。入力: {item}）")
+        k, v = (p.strip() for p in item.split("=", 1))
+        val = parse_amount(v)
+        if val > 0:
+            out[k] = val
+    return out
 
 
 def parse_amount(text) -> float:

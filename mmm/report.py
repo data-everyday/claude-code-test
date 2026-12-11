@@ -19,6 +19,33 @@ import pandas as pd  # noqa: E402
 
 from .analysis import MIN_LINE_RATIO, interval_label  # noqa: E402
 
+
+def _enable_jp_font() -> bool:
+    """日本語のフォント（Noto Sans CJK・IPA など）があれば、グラフの文字の予備フォントに加える
+    （英語の文字は今のフォントのまま、日本語の文字だけそのフォントで描く）。なければ False。"""
+    import glob
+
+    from matplotlib import font_manager
+
+    pats = ["/usr/share/fonts/**/NotoSansCJK*-Regular.tt[cf]", "/usr/share/fonts/**/NotoSansJP*.[ot]tf",
+            "/usr/share/fonts/**/ipaexg.ttf", "/usr/share/fonts/**/ipag.ttf", "/usr/share/fonts/**/Takao*Gothic*.ttf",
+            "/usr/share/fonts/**/wqy-zenhei.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"]
+    for pat in pats:
+        for f in sorted(glob.glob(pat, recursive=True)):
+            try:
+                font_manager.fontManager.addfont(f)
+                name = font_manager.FontProperties(fname=f).get_name()
+            except Exception:  # noqa: BLE001
+                continue
+            fam = list(plt.rcParams["font.family"])
+            base = fam if fam != ["sans-serif"] else list(plt.rcParams["font.sans-serif"][:1])
+            plt.rcParams["font.family"] = base + [name]
+            return True
+    return False
+
+
+JP_FONT = _enable_jp_font()
+
 PALETTE = ["#2a6fdb", "#e8743b", "#19a979", "#945ecf", "#13a4b4", "#d64f8f", "#bf9b30",
            "#6f7c91"]
 
@@ -460,6 +487,7 @@ def fig_weekly_saturation(curve: pd.DataFrame, points: pd.DataFrame, chans: list
         ax.set_title(ch, fontsize=10)
         ax.set_xlabel(f"weekly effective {xunit(ch)} (after adstock)" if xcol == "effective_spend"
                       else f"weekly {xunit(ch)}", fontsize=8)
+        _apply_xstep(ax, ch)
         ax.set_ylabel("weekly contribution" if xcol == "effective_spend"
                       else "contribution incl. carryover", fontsize=8)
         ax.tick_params(labelsize=7)
@@ -558,6 +586,7 @@ def fig_roi_curves(curve: pd.DataFrame, points: pd.DataFrame, chans: list[str], 
                                 bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85), zorder=6)
         ax.set_title(f"{ch}  (S-shape)" if z["s_shape"] else ch, fontsize=10)
         ax.set_xlabel(f"weekly {xunit(ch)}", fontsize=8)
+        _apply_xstep(ax, ch)
         ax.set_ylabel(f"ROI (KPI per {en} spend)" if mult != 1 else "ROI (KPI / spend)", fontsize=8)
         ax.tick_params(labelsize=7)
         ax.spines[["top", "right"]].set_visible(False)
@@ -581,6 +610,40 @@ def _plain_right(ch: str, points: pd.DataFrame, zones: pd.DataFrame) -> float:
     return right
 
 
+_XSTEP: dict[str, float] = {}  # 横軸の目盛の間隔の指定 {チャネル: 間隔}（report.x_tick_step）
+
+
+def set_x_tick_step(steps: dict | None) -> None:
+    _XSTEP.clear()
+    _XSTEP.update({str(k): float(v) for k, v in (steps or {}).items() if v})
+
+
+def _money_tick(v: float) -> str:
+    """金額の目盛: 1000万、2000万、1億 のように（0 は 0）。日本語のフォントがなければ 10M、20M、100M。"""
+    if abs(v) < 1e-9:
+        return "0"
+    if not JP_FONT:
+        return f"{v / 1e6:,.0f}M" if abs(v) >= 1e6 else f"{v:,.0f}"
+    if abs(v) >= 1e8 and abs(v) % 1e8 < 1e-6:
+        return f"{v / 1e8:.0f}億"
+    if abs(v) >= 1e4:
+        x = v / 1e4
+        return f"{x:.0f}万" if abs(x - round(x)) < 1e-9 else f"{x:.1f}万"
+    return f"{v:,.0f}"
+
+
+def _apply_xstep(ax, ch: str) -> None:
+    """report.x_tick_step で指定したチャネルの横軸を、その間隔の目盛にする（金額は 1000万 のような表記）。"""
+    step = _XSTEP.get(ch)
+    if not step:
+        return
+    ax.xaxis.set_major_locator(matplotlib.ticker.MultipleLocator(step))
+    if not _UNITS.get(ch):  # 金額のチャネル
+        ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: _money_tick(v)))
+    else:
+        ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+
+
 def _plain_axes(ax, ch: str, y_decimals: bool = False) -> None:
     """シンプル版の軸: 黒、カンマ区切りの目盛（指数表記なし）。GRP のチャネルの横軸は 100 刻み。"""
     ax.set_title(ch, fontsize=10, color="black")
@@ -591,6 +654,7 @@ def _plain_axes(ax, ch: str, y_decimals: bool = False) -> None:
         ax.xaxis.set_major_locator(matplotlib.ticker.MultipleLocator(100))
     else:  # 金額のチャネル（100 円刻みでは細かすぎるため、きりのよい間隔を自動で）
         ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5))
+    _apply_xstep(ax, ch)
     ax.tick_params(labelsize=8, colors="black")
     ax.spines[["top", "right"]].set_visible(False)
     ax.spines[["left", "bottom"]].set_color("black")
@@ -761,6 +825,7 @@ def fig_efficiency_zones(curve: pd.DataFrame, points: pd.DataFrame, chans: list[
             ax.patch.set_visible(False)
         ax.set_title(f"{ch}  (S-shape)" if z["s_shape"] else ch, fontsize=10)
         ax.set_xlabel(f"weekly {xunit(ch)}", fontsize=8)
+        _apply_xstep(ax, ch)
         ax.set_ylabel("contribution incl. carryover", fontsize=8)
         ax.tick_params(labelsize=7)
         ax.spines[["top", "right"]].set_visible(False)
@@ -875,6 +940,7 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                  zones: pd.DataFrame | None = None, roi_sim: pd.DataFrame | None = None) -> None:
     IL = interval_label()
     set_units(summ)
+    set_x_tick_step(getattr(cfg, "x_tick_step", {}))
     hero_html = ""  # 冒頭で目立たせる「広告による増分のシェア」（下で total_kpi 等の計算後に作成）
     prior_html = ""
     if prior_share:

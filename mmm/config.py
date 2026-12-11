@@ -77,6 +77,7 @@ class Config:
     cpa_lines_per_channel: dict[str, list[float]] = field(default_factory=dict)
     cpa_lines_auto: bool = True
     saturation_table_step: dict[str, float] = field(default_factory=dict)  # 早見表の刻み {チャネル: 刻み}
+    x_tick_step: dict[str, float] = field(default_factory=dict)  # 飽和曲線・ROI のグラフの横軸の目盛の間隔 {チャネル: 間隔}
     start_date: str | None = None  # 学習期間の開始（この日以降の週）。None = データの最初から
     end_date: str | None = None  # 学習期間の終了（この日以前の週）。None = KPI がある最後の週まで
     roi_per: float | None = None  # ROI を「広告費 M あたり」で表示する M（None = データから自動）
@@ -430,6 +431,7 @@ def load_config(path: str | Path, overrides: dict[str, Any] | None = None) -> Co
         end_date=_date_or_none(_get(raw, "data.end_date")),
         saturation_table_step={str(k): float(v) for k, v in
                                (_get(raw, "report.saturation_table_step", {}) or {}).items() if v},
+        x_tick_step={str(k): float(v) for k, v in (_get(raw, "report.x_tick_step", {}) or {}).items() if v},
         decomp_show_external=bool(_get(raw, "report.decomp_show_external", True)),
         scenarios=_get(raw, "scenarios", []) or [],
     )

@@ -1475,3 +1475,15 @@ def test_parse_plan_money_without_header():
     assert k2 == "series" and d2["value"].sum() == pytest.approx(d["value"].sum())
     d3, k3 = parse_any_plan("26/11/09\t26/11/16\n100\t200\n", None)  # 横 2 行は従来どおり
     assert k3 == "plan" and d3["value"].tolist() == [100, 200]
+
+
+def test_x_tick_step(tmp_path):
+    """report.x_tick_step: 設定の読み込み、Colab の入力（1000万）、目盛の表記。"""
+    from mmm.colab import parse_amount_kv
+    from mmm.report import _money_tick
+
+    assert parse_amount_kv("youtube=1000万, tv=100") == {"youtube": 1e7, "tv": 100.0}
+    cfg = load_config(_write_cfg(tmp_path, "report: {x_tick_step: {search: 10000000}}\n"))
+    assert cfg.x_tick_step == {"search": 1e7}
+    labs = [_money_tick(v) for v in (0, 1e7, 2e7, 1e8)]
+    assert labs in (["0", "1000万", "2000万", "1億"], ["0", "10M", "20M", "100M"])
