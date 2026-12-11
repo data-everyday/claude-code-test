@@ -1422,7 +1422,7 @@ def test_shift_scenarios(tmp_path):
 
 
 def test_budget_two_patterns(tmp_path):
-    """2 パターン: A = ROI 最大の水準、A' は同じ予算で来場 ≥ A、B は目標を満たす最小予算（TV は最低 GRP 以上）。"""
+    """2 パターン: A = ROI 最大の水準、B は目標を満たす最小予算。全媒体、毎週の最低 = 限界 ROI 最大の点。"""
     from types import SimpleNamespace
 
     from mmm.__main__ import main
@@ -1439,27 +1439,38 @@ def test_budget_two_patterns(tmp_path):
     post = load_posterior(cfg.output_dir / "posterior.nc")
     z = efficiency_zones(md, mmm, SimpleNamespace(posterior=post))
     per = ("2030-01-07", "2030-06-24")
-    kw = dict(period=per, ad_share=0.2, channels=["search", "social"], tv_channel="tv", tv_min=50.0, n_draws=120)
+    kw = dict(period=per, ad_share=0.2, channels=["search", "social"], tv_channel="tv", n_draws=120)
     r0 = plan_two_patterns(md, mmm, post, z, total_target=1.0, **kw)
-    A, A2, B = r0["patterns"]
-    assert A2["budget"] == pytest.approx(A["budget"], rel=1e-4) and A2["ad_visits"] >= A["ad_visits"] * 0.98
-    tA = A["table"].set_index("媒体")
-    assert tA.loc["tv", "週次出稿量"] >= 50 - 1e-6
-    for P in (A, A2, B):  # 媒体の値を足すと、全体の増分（中央値）に一致する
-        assert P["table"]["増分来場（期間内）"].sum() == pytest.approx(P["ad_visits"], rel=1e-9)
+    A, B = r0["patterns"]
+    fl = {c: v["量"] for c, v in r0["floors"].items()}
+    zz = z.set_index("channel")
+    for c in ["tv", "search", "social"]:  # 毎週の最低 = 限界 ROI 最大の点（S 字の変曲点。C 字は 0）
+        exp = zz.loc[c, "inflection"] if zz.loc[c, "s_shape"] else 0.0
+        assert fl[c] == pytest.approx(exp)
+    for P in (A, B):
+        t = P["table"].set_index("媒体")
+        assert (t["週次出稿量"] >= t["毎週の最低出稿量"] * (1 - 1e-9)).all()  # 減額しても最低水準は毎週出す
+        assert P["table"]["増分来場（期間内）"].sum() == pytest.approx(P["ad_visits"], rel=1e-9)  # 媒体の和 = 全体
     tgt = A["ad_visits"] * 1.5
     r = plan_two_patterns(md, mmm, post, z, total_target=tgt / 0.2, **kw)
-    B = r["patterns"][2]
+    B = r["patterns"][1]
     if r["feasible"]:
         assert B["ad_visits"] >= tgt * 0.99 and B["budget"] > A["budget"]
-        assert B["visits_per_million"] <= A2["visits_per_million"] * 1.02  # 目標達成は効率が落ちる
-    assert B["table"].set_index("媒体").loc["tv", "週次出稿量"] >= 50 - 1e-6
-    pd.DataFrame({"車種": ["X"], "開始": [per[0]], "終了": [per[1]], "全体目標": [tgt / 0.2],
-                  "TV最低GRP": [30], "TV単価": ["12"]}).to_csv(tmp_path / "tg.csv", index=False)
+        assert B["visits_per_million"] <= A["visits_per_million"] * 1.02  # 目標達成は効率が落ちる
+    # 最低水準の上書き（TV は GRP）
+    r2 = plan_two_patterns(md, mmm, post, z, total_target=1.0, floors={"tv": 40}, **kw)
+    t2 = r2["patterns"][1]["table"].set_index("媒体")
+    assert t2.loc["tv", "毎週の最低出稿量"] == pytest.approx(40) and t2.loc["tv", "週次出稿量"] >= 40 - 1e-6
+    # CLI: 広告貢献の割合は推定結果から（auto）
+    from mmm.analysis import media_share
+    share = media_share(md, SimpleNamespace(posterior=post))["mean"]
+    pd.DataFrame({"車種": ["X"], "開始": [per[0]], "終了": [per[1]], "全体目標": [10000],
+                  "TV単価": ["12"]}).to_csv(tmp_path / "tg.csv", index=False)
     assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg.csv"), "--patterns",
-                 "--channels", "search,social", "--model-label", "CX-5"]) == 0
+                 "--channels", "search,social", "--model-label", "CX-5", "--floor", "tv=30"]) == 0
     sm = pd.read_csv(cfg.output_dir / "budget_patterns_summary.csv")
-    assert len(sm) == 3 and (cfg.output_dir / "budget_patterns.html").exists()
+    assert len(sm) == 2 and (cfg.output_dir / "budget_patterns.html").exists()
+    assert sm["広告貢献の割合"].iloc[0] == pytest.approx(share) and sm["広告で取る目標"].iloc[0] == pytest.approx(10000 * share)
     al = pd.read_csv(cfg.output_dir / "budget_patterns_allocation.csv")
     tv = al[(al["媒体"] == "tv")]
     assert list(tv["週次出稿額"]) == pytest.approx(list(tv["週次出稿量"] * 12))

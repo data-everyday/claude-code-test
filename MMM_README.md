@@ -290,7 +290,7 @@ Colab は「（任意）予算配分の最適化」のセル（金額は `5000�
 `python -m mmm mixplan --targets targets.csv --tv-plan tv_plan.csv --channels youtube,ott,display,search,social`
 （`mixplan_summary.csv` / `mixplan_allocation.csv` / `mixplan.html`）
 
-1. 広告で取る目標 = 新規来場の全体目標 × 広告比率（既定 20%。残りは広告以外 = 自然流入などとみなす）
+1. 広告で取る目標 = 新規来場の全体目標 × 広告貢献の割合（既定 `--ad-share auto` = 推定結果の「広告による増分 ÷ KPI の合計」。残りは広告以外 = 自然流入などとみなす）
 2. TV はプランの週次 GRP で固定し、目標期間内に TV で取れる来場（持ち越し込み）を計算
 3. 残りを TV 以外の媒体で取るのに必要な最小の予算と媒体配分（目標期間の全週に毎週同じ額。週額の上限 = 過去の最大の週次出稿額 × `--cap`（既定 1.5））
 
@@ -298,16 +298,18 @@ Colab は「（任意）予算配分の最適化」のセル（金額は `5000�
 媒体ごとの効果・飽和・持ち越しは推定したモデル（CX-5）の値をすべての車種に当てはめる（車種間で同じという仮定）。`--probability 0.8` で 8 割の確率で目標に届く予算。
 
 ### 2 パターン（ROI 最大／目標達成）
-`python -m mmm mixplan --targets targets.csv --patterns --channels youtube,ott,display,search,social --tv-min 50 --model-label CX-5`
+`python -m mmm mixplan --targets targets.csv --patterns --channels youtube,ott,display,search,social --model-label CX-5`
 （`budget_patterns_summary.csv` / `budget_patterns_allocation.csv` / `budget_patterns.html`）
 
 全媒体（TV を含む）を目標期間の全週に毎週同じ額で出稿する前提（期間より前の出稿は 0）。
 - **A. ROI 最大**：媒体ごとに平均 ROI が最大になる週次出稿（S 字）。C 字の媒体は ROI 最大が 0 になるため、最大効果の 1/3 に達する出稿（`--c-point zero` で 0）
-- **A2. 全体最適**：A と同じ予算を、来場が最大になるよう媒体間で配分し直した場合
 - **B. 目標達成**：広告で取る目標を達成確率 `--probability` で満たす最小の予算（ROI は A より下がり得る）
 
-TV は週 `--tv-min` GRP 以上（ゼロにしない制約）。`--tv-mode plan --tv-plan tv_plan.csv` で TV だけプランで固定。
-目標の表の任意の列: `TV最低GRP`（車種ごとの TV の最低 GRP）、`TV単価`（1 GRP あたりの円。省略時は推定データの実績）。
+毎週の最低出稿：各媒体、限界 ROI が最大になる点（飽和曲線の変曲点。C 字は 0）までは全週で必ず出稿する（B で減額してもこの水準は下回らない）。
+`--floor "youtube=300万, tv=40"` で媒体ごとに上書き（TV は GRP、0 で最低なし）、`--no-mroi-floor` で使わない。`--tv-min` は TV の追加の下限（任意）。
+`--tv-mode plan --tv-plan tv_plan.csv` で TV だけプランで固定。
+目標の表の任意の列: `広告比率`（車種ごとに指定する場合）、`TV最低GRP`、`TV単価`（1 GRP あたりの円。省略時は推定データの実績）。
+「目標を達成する確率」= 事後分布のサンプルごとに広告による来場を計算し、目標以上になった割合（0.5 = 中央値で目標に届く予算）。
 レポートの冒頭に留意事項（推定に使った車種・週数、他車種へ同じ効果を当てはめていること、データ追加で変わり得ること）を表示。
 
 ## 出稿プランのシナリオ比較（TV 減額分の振替など、再推定なし）

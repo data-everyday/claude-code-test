@@ -68,14 +68,19 @@ def main(argv=None) -> int:
     p_mx.add_argument("--tv-channel", default="tv", help="TV のチャネル名（既定 tv）")
     p_mx.add_argument("--date-col", help="TV プランの日付の列名（省略時は 1 列目）")
     p_mx.add_argument("--channels", default="youtube,ott,display,search,social", help="配分する媒体（カンマ区切り）")
-    p_mx.add_argument("--ad-share", type=float, default=0.2, help="広告比率の既定（目標の表に列があればそちらを優先）")
+    p_mx.add_argument("--ad-share", default="auto",
+                      help="広告貢献の割合（0.2 や 20）。auto（既定）= 推定結果の「広告による増分 ÷ KPI の合計」。目標の表の「広告比率」列が優先")
     p_mx.add_argument("--cap", type=float, default=1.5, help="週額の上限 = 過去の最大の週次出稿額 × cap")
     p_mx.add_argument("--probability", type=float, default=0.5, help="達成確率（0.5 = 中央値で目標に届く予算）")
     p_mx.add_argument("--patterns", action="store_true",
-                      help="2 パターン（A. ROI 最大 / A2. その予算を全体最適 / B. 目標達成の最小予算）で出す。"
+                      help="2 パターン（A. ROI 最大 / B. 目標達成の最小予算）で出す。"
                            "全媒体を毎週一定額（--tv-mode plan で TV のみプラン固定）")
     p_mx.add_argument("--tv-mode", choices=["constant", "plan"], default="constant",
                       help="--patterns のときの TV の扱い: constant = 毎週一定の GRP（最適化）/ plan = プランで固定")
+    p_mx.add_argument("--floor", default="",
+                      help="毎週の最低出稿量の上書き（例: youtube=300万, tv=40。TV は GRP。0 で最低なし）。"
+                           "省略した媒体は限界 ROI 最大の点（S 字の変曲点。C 字は 0）")
+    p_mx.add_argument("--no-mroi-floor", action="store_true", help="限界 ROI 最大の点を毎週の最低出稿にしない")
     p_mx.add_argument("--tv-min", type=float, default=0.0, help="TV の週の最低 GRP（TV をゼロにしない制約。目標の表の「TV最低GRP」列が優先）")
     p_mx.add_argument("--cpu", help="1 単位あたりの費用の上書き（例: tv=800000。目標の表の「TV単価」列が TV に優先）")
     p_mx.add_argument("--c-point", choices=["third", "zero"], default="third",
@@ -332,15 +337,14 @@ def _mixplan(cfg, args) -> int:
             name = str(r["車種"]).strip()
             tv_col = str(r["TV列"]).strip() if "TV列" in tg.columns and pd.notna(r.get("TV列")) else name
             series = load_plan_file(args.tv_plan, tv_col, args.date_col) if args.tv_plan else None
-            share = float(r["広告比率"]) if "広告比率" in tg.columns and pd.notna(r.get("広告比率")) else args.ad_share
-            share = share / 100 if share > 1 else share
+            share, _src = _ad_share(args, md, posterior, r, tg)
             res = plan_mix(md, mmm, posterior, period=(str(r["開始"]), str(r["終了"])), total_target=float(r["全体目標"]),
                            ad_share=share, tv_channel=args.tv_channel if series is not None else None,
                            tv_series=series, channels=chans, cap=args.cap, probability=args.probability, name=name)
             res["cap"] = args.cap
             results.append(res)
             print(f"[{name}] {res['period_start']:%Y-%m-%d}〜{res['period_end']:%Y-%m-%d}（{res['weeks']}週）: "
-                  f"広告で取る目標 {res['ad_target']:,.0f}（全体 {res['total_target']:,.0f} × {share:.0%}）"
+                  f"広告で取る目標 {res['ad_target']:,.0f}（全体 {res['total_target']:,.0f} × 広告貢献 {share:.1%}・{_src}）"
                   f" = TV {res['tv_visits']:,.0f} ＋ TV以外 {res['remaining_target']:,.0f} → TV以外の必要予算 "
                   f"{res['digital_budget']:,.0f}" + ("" if res["feasible"] else "（⚠ 上限まで出しても届かない）"))
     except ValueError as e:
@@ -387,6 +391,34 @@ def _load_model(cfg, args):
     return md, BayesianMMM(cfg, md), posterior
 
 
+def _ad_share(args, md, posterior, row, tg) -> tuple[float, str]:
+    """広告貢献の割合と、その出どころ。目標の表の「広告比率」列 → --ad-share → 推定結果（auto）。"""
+    import pandas as pd
+
+    if "広告比率" in tg.columns and pd.notna(row.get("広告比率")):
+        v, src = float(str(row["広告比率"]).replace("%", "")), "目標の表の指定"
+    elif str(args.ad_share).strip().lower() not in ("", "auto", "model"):
+        v, src = float(str(args.ad_share).replace("%", "")), "指定"
+    else:
+        from types import SimpleNamespace
+
+        from .analysis import media_share
+        return float(media_share(md, SimpleNamespace(posterior=posterior))["mean"]), "推定結果の広告貢献の割合"
+    return (v / 100 if v > 1 else v), src
+
+
+def _parse_floor(text: str) -> dict:
+    from .colab import parse_amount
+
+    out = {}
+    for item in [x.strip() for x in str(text or "").replace("、", ",").replace("＝", "=").split(",") if x.strip()]:
+        if "=" not in item:
+            raise ValueError(f"--floor は「媒体名=量」で指定してください（例: youtube=300万。入力: {item}）")
+        k, v = (p.strip() for p in item.split("=", 1))
+        out[k] = parse_amount(v)
+    return out
+
+
 def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
     from types import SimpleNamespace
 
@@ -403,8 +435,7 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
     try:
         for _, r in tg.iterrows():
             name = str(r["車種"]).strip()
-            share = float(r["広告比率"]) if "広告比率" in tg.columns and pd.notna(r.get("広告比率")) else args.ad_share
-            share = share / 100 if share > 1 else share
+            share, share_src = _ad_share(args, md, posterior, r, tg)
             tv_min = float(r["TV最低GRP"]) if "TV最低GRP" in tg.columns and pd.notna(r.get("TV最低GRP")) else args.tv_min
             cpu = dict(cpu0)
             if "TV単価" in tg.columns and pd.notna(r.get("TV単価")):
@@ -419,10 +450,12 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
                                     total_target=float(r["全体目標"]), ad_share=share, channels=chans,
                                     tv_channel=args.tv_channel if args.tv_channel in md.channel_names else None,
                                     tv_mode=args.tv_mode, tv_series=series, tv_min=tv_min, cpu=cpu, cap=args.cap,
-                                    probability=args.probability, c_point=args.c_point, name=name)
+                                    probability=args.probability, c_point=args.c_point, name=name,
+                                    floors=_parse_floor(args.floor), use_mroi_floor=not args.no_mroi_floor)
+            res["ad_share_source"] = share_src
             results.append(res)
             txt = " / ".join(f"{p['key']}: 予算 {p['budget']:,.0f} → 来場 {p['ad_visits']:,.0f}" for p in res["patterns"])
-            print(f"[{name}] 広告で取る目標 {res['ad_target']:,.0f}（全体 {res['total_target']:,.0f} × {share:.0%}）: {txt}"
+            print(f"[{name}] 広告で取る目標 {res['ad_target']:,.0f}（全体 {res['total_target']:,.0f} × 広告貢献 {share:.1%}・{share_src}）: {txt}"
                   + ("" if res["feasible"] else "（⚠ 上限まで出しても届かない）"))
     except ValueError as e:
         print(f"❌ {e}")
@@ -437,7 +470,7 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
             rows.append(t)
             summ.append({"車種": r["name"], "パターン": f"{p['key']}. {p['label']}", "開始": r["period_start"],
                          "終了": r["period_end"], "週数": r["weeks"], "全体目標": r["total_target"],
-                         "広告比率": r["ad_share"], "広告で取る目標": r["ad_target"], "予算": p["budget"],
+                         "広告貢献の割合": r["ad_share"], "広告で取る目標": r["ad_target"], "予算": p["budget"],
                          "広告による来場": p["ad_visits"], "全体の見込み": p["total_visits"],
                          "目標を達成する確率": p["prob_target_met"], "100万円あたりの来場": p["visits_per_million"],
                          "1来場あたりの費用": p["cost_per_visit"]})
