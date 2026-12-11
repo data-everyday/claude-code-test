@@ -255,7 +255,7 @@ def build_forecast_plan(*, weeks: int, grp_channel: str = "", grp_column: str = 
 
 
 # Colab ノートブックの版（ノートブック側の版がこれより古いと ① で注意を出す）
-NOTEBOOK_VERSIONS = {"cx5": "2026-12-11d"}
+NOTEBOOK_VERSIONS = {"cx5": "2026-12-11e"}
 
 
 def check_notebook_version(kind: str, version: str) -> str | None:
@@ -307,6 +307,21 @@ def parse_amount_kv(text: str) -> dict[str, float]:
         val = parse_amount(v)
         if val > 0:
             out[k] = val
+    return out
+
+
+def parse_name_values(text: str) -> dict[str, float]:
+    """`CX-5=13,000, CX-30=5000、CX-60=0.3万` → {"CX-5": 13000, "CX-30": 5000, "CX-60": 3000}。
+    区切りはカンマ・読点・セミコロン・改行（数値の 3 桁区切りのカンマも可）。"""
+    import re
+
+    out = {}
+    for m in re.finditer(r"([^=＝,，;；、\n]+?)\s*[=＝]\s*(\d[\d,，]*(?:\.\d+)?\s*[万億]?)", str(text or "")):
+        k = m.group(1).strip()
+        if k:
+            out[k] = parse_amount(m.group(2).rstrip(",，"))
+    if str(text or "").strip() and not out:
+        raise ValueError(f"「車種=数」で入力してください（例: CX-5=13000, CX-30=5000。入力: {text}）")
     return out
 
 

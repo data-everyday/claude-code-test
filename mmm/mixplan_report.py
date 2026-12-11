@@ -135,6 +135,7 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
             summ.append({
                 "車種": r["name"], "パターン": f"{pt['key']}. {pt['label']}",
                 "目標期間": f"{r['period_start']:%Y-%m-%d}〜{r['period_end']:%Y-%m-%d}（{r['weeks']}週）",
+                "出稿月": r.get("flight", "全期間"),
                 "広告で取る目標": r["ad_target"], "予算（期間）": pt["budget"], "見込みの広告による来場": pt["ad_visits"],
                 "全体の見込み（÷広告比率）": pt["total_visits"], "目標を達成する確率": pt["prob_target_met"],
                 "100万円あたりの来場": pt["visits_per_million"], "1来場あたりの費用": pt["cost_per_visit"],
@@ -148,8 +149,13 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
     blocks = []
     for r in results:
         src = f'（{html.escape(r["ad_share_source"])}）' if r.get("ad_share_source") else ""
+        if r.get("ad_share_source") == "手入力":
+            how = "手入力" + (f'。全体目標 {r["total_target"]:,.0f} の {r["ad_share"]:.1%}'
+                             if np.isfinite(r["total_target"]) else "")
+        else:
+            how = f'全体目標 {r["total_target"]:,.0f} × 広告貢献の割合 {r["ad_share"]:.1%}{src}'
         blocks.append(f'<h3>{html.escape(r["name"])}</h3><p class="muted">広告で取る目標 {r["ad_target"]:,.0f}{U}'
-                      f'（全体目標 {r["total_target"]:,.0f} × 広告貢献の割合 {r["ad_share"]:.1%}{src}）</p>')
+                      f'（{how}）／出稿月 {html.escape(r.get("flight", "全期間"))}</p>')
         if not r["feasible"]:
             blocks.append(f'<div class="warn">⚠ 全媒体を上限（過去の最大の週次出稿 × {r["cap"]:g} 倍）まで出稿しても届きません'
                           f'（上限で取れる見込み {r["max_achievable"]:,.0f}{U}）。B は上限まで出した場合です。</div>')
@@ -165,8 +171,9 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
                 if c in t.columns:
                     t[c] = [f_.format(v) if isinstance(v, (int, float)) and pd.notna(v) else ("" if pd.isna(v) else v)
                             for v in t[c]]
+            tot = f'全体 {pt["total_visits"]:,.0f}{U}、' if np.isfinite(pt["total_visits"]) else ""
             blocks.append(f'<h4>{pt["key"]}. {html.escape(pt["label"])}：予算 {jp_num(pt["budget"])}円 → '
-                          f'広告による来場 {pt["ad_visits"]:,.0f}{U}（全体 {pt["total_visits"]:,.0f}{U}、'
+                          f'広告による来場 {pt["ad_visits"]:,.0f}{U}（{tot}'
                           f'目標達成の確率 {pt["prob_target_met"]:.0%}）</h4><div class="scroll">{_table(t)}</div>')
     r0 = results[0] if results else {}
     tv_txt = ""
@@ -181,8 +188,8 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
 <h1>目標来場に対する予算の試算（ROI 最大／目標達成の 2 パターン）</h1>
 <p class="muted">生成日時 {datetime.now():%Y-%m-%d %H:%M} ／ KPI {html.escape(cfg.kpi_name)}</p>
 {caveat_html(model_label, r0.get('n_train', 0))}
-<p class="muted"><b>考え方</b>：全媒体を目標期間の全週に毎週同じ額で出稿する前提（初回の試算。キャンペーン期間・予算が確定したら更新）。
-期間より前の出稿は 0 とし、持ち越しは期間の中で積み上がります。{tv_txt}
+<p class="muted"><b>考え方</b>：各媒体、出稿する月（表の「出稿月」。指定がなければ目標期間の全週）の毎週に同じ額で出稿する前提。
+期間より前の出稿は 0 とし、持ち越しは期間の中で積み上がります（出稿しない週にも、それまでの出稿の持ち越しは効きます。目標期間の最終週で打ち切り）。{tv_txt}
 <br><b>A. ROI 最大</b>：媒体ごとに、平均 ROI（来場 ÷ 出稿）が最大になる週次出稿（S 字の媒体）。C 字の媒体は ROI 最大が出稿 0 になるため、
 {'最大効果の 1/3 に達する出稿（効率が大きく鈍化しない範囲の目安）' if r0.get('c_point', 'third') == 'third' else '0'} としています。
 効率を重視した場合に取れる来場と予算です。

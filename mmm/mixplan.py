@@ -189,12 +189,20 @@ def load_targets(path) -> pd.DataFrame:
             except UnicodeDecodeError:
                 continue
     df.columns = [str(c).strip() for c in df.columns]
-    need = ["車種", "開始", "終了", "全体目標"]
+    need = ["車種", "開始", "終了"]
     miss = [c for c in need if c not in df.columns]
+    if not ({"全体目標", "広告で取る目標"} & set(df.columns)):
+        miss.append("全体目標（または 広告で取る目標）")
     if miss:
-        raise ValueError(f"目標の表に列がありません: {miss}（必要な列: {need}、任意: 広告比率, TV列）")
+        raise ValueError(f"目標の表に列がありません: {miss}（必要な列: 車種, 開始, 終了, 全体目標 または 広告で取る目標。"
+                         "任意: 広告比率, 出稿月, TV列）")
     df = df.dropna(subset=["車種"]).copy()
-    df["全体目標"] = pd.to_numeric(df["全体目標"].astype(str).str.replace(",", ""), errors="raise")
+    for c in ("全体目標", "広告で取る目標"):
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c].astype(str).str.replace(",", "").replace({"nan": None, "": None}),
+                                  errors="raise")
+    if "全体目標" not in df.columns:
+        df["全体目標"] = np.nan
     return df
 
 
@@ -259,9 +267,65 @@ def mroi_floors(md: ModelData, zones: pd.DataFrame, channels: list[str]) -> dict
     return out
 
 
-def _const_model(md: ModelData, mmm: BayesianMMM, p: dict, idx: list[int], cpu: np.ndarray, n: int):
-    """毎週同じ額（円）を n 週出したときの、媒体ごとの期間内の増分（サンプルごと）を返す関数。"""
-    cw = [_cum_weights(mmm, p, i, n) for i in idx]
+def parse_months(text, weeks: pd.DatetimeIndex) -> np.ndarray:
+    """出稿する月の指定 → 週ごとの出稿の有無（週の初日の月で判定）。空欄 = 全週。
+    例: "4~9, 1"（月の番号。10~3 のように年をまたいでも可）、"2027-04~2027-09, 2028-01"、"4月,5月"。"""
+    import re
+
+    t = str(text or "").strip()
+    if t.lower() in ("", "nan", "none", "全期間", "all"):
+        return np.ones(len(weeks), dtype=bool)
+    t = t.replace("、", ",").replace("，", ",").replace("〜", "~").replace("～", "~").replace("月", "").replace("/", "-")
+    ym = weeks.year * 12 + (weeks.month - 1)
+    on = np.zeros(len(weeks), dtype=bool)
+    for tok in [x.strip() for x in t.split(",") if x.strip()]:
+        m = re.fullmatch(r"(\d{1,2})\s*[~-]\s*(\d{1,2})", tok) or re.fullmatch(r"(\d{1,2})", tok)
+        if m:
+            lo = int(m.group(1))
+            hi = int(m.group(2)) if m.lastindex == 2 else lo
+            if not (1 <= lo <= 12 and 1 <= hi <= 12):
+                raise ValueError(f"出稿月の月は 1〜12 で指定してください（入力: {tok}）")
+            ms = list(range(lo, hi + 1)) if lo <= hi else list(range(lo, 13)) + list(range(1, hi + 1))
+            on |= np.isin(weeks.month, ms)
+            continue
+        m = re.fullmatch(r"(\d{4})-(\d{1,2})(?:\s*~\s*(\d{4})-(\d{1,2}))?", tok)
+        if not m:
+            raise ValueError(f"出稿月の書き方が読めません: 「{tok}」（例: 4~9, 1 / 2027-04~2027-09）")
+        a = int(m.group(1)) * 12 + int(m.group(2)) - 1
+        b = int(m.group(3)) * 12 + int(m.group(4)) - 1 if m.group(3) else a
+        on |= (ym >= a) & (ym <= b)
+    return on
+
+
+def month_label(mask: np.ndarray, weeks: pd.DatetimeIndex) -> str:
+    """出稿する週 → 「2027-04〜2027-09, 2028-01」のような月の表記。"""
+    if mask.all():
+        return "全期間"
+    ms = sorted(set(int(y) * 12 + int(m) - 1 for y, m in zip(weeks.year[mask], weeks.month[mask])))
+    if not ms:
+        return "出稿なし"
+    out, start = [], ms[0]
+    for prev, cur in zip(ms, ms[1:] + [None]):
+        if cur != prev + 1:
+            f = f"{start // 12}-{start % 12 + 1:02d}"
+            out.append(f if start == prev else f"{f}〜{prev // 12}-{prev % 12 + 1:02d}")
+            start = cur
+    return ", ".join(out)
+
+
+def _const_model(md: ModelData, mmm: BayesianMMM, p: dict, idx: list[int], cpu: np.ndarray, n: int,
+                 masks: list | None = None):
+    """出稿する週（masks。省略時は全週）に毎週同じ額（円）を出したときの、媒体ごとの期間内の増分（サンプルごと）を
+    返す関数。持ち越しは出稿しない週にも効き、期間の最終週で打ち切る（② と同じ数え方）。"""
+    cw = []
+    for k, i in enumerate(idx):
+        m = np.ones(n) if masks is None else np.asarray(masks[k], dtype=float)
+        L = int(mmm.spec.lags[i])
+        w = p["_w"][:, :L, i]
+        c = np.zeros((len(w), n))
+        for lag in range(min(L, n)):  # t 週目に効いている量 = Σ_lag w_lag × 出稿の有無[t − lag]
+            c[:, lag:] += w[:, lag:lag + 1] * m[None, :n - lag]
+        cw.append(c)
 
     def f(amts):
         per = []
@@ -273,8 +337,10 @@ def _const_model(md: ModelData, mmm: BayesianMMM, p: dict, idx: list[int], cpu: 
     return f
 
 
-def _min_budget(achieved, lb: np.ndarray, ub: np.ndarray, target: float) -> tuple[np.ndarray, bool]:
-    """lb ≤ 週額 ≤ ub で achieved(週額) ≥ target となる、週額の合計が最小の解。"""
+def _min_budget(achieved, lb: np.ndarray, ub: np.ndarray, target: float,
+                weight: np.ndarray | None = None) -> tuple[np.ndarray, bool]:
+    """lb ≤ 週額 ≤ ub で achieved(週額) ≥ target となる、期間の予算（週額 × 出稿週数 weight）の合計が最小の解。"""
+    wt = np.ones(len(lb)) if weight is None else np.asarray(weight, dtype=float)
     if achieved(lb) >= target:
         return lb.copy(), True
     if achieved(ub) < target:
@@ -287,7 +353,7 @@ def _min_budget(achieved, lb: np.ndarray, ub: np.ndarray, target: float) -> tupl
     cons = [{"type": "ineq", "fun": lambda z: (achieved(amt(z)) - target) / tgt_s}]
     best = None
     for start in (0.5, 0.25, 0.9, 0.1):
-        r = minimize(lambda z: amt(z).sum() / ub.sum(), np.full(len(lb), start), method="SLSQP",
+        r = minimize(lambda z: (amt(z) * wt).sum() / max((ub * wt).sum(), 1e-9), np.full(len(lb), start), method="SLSQP",
                      bounds=[(0, 1)] * len(lb), constraints=cons, options={"maxiter": 300, "ftol": 1e-10})
         z = np.clip(r.x, 0, 1)
         if achieved(amt(z)) < target:
@@ -295,7 +361,7 @@ def _min_budget(achieved, lb: np.ndarray, ub: np.ndarray, target: float) -> tupl
                 z = np.minimum(z * 1.003 + 1e-4, 1)
                 if achieved(amt(z)) >= target:
                     break
-        if achieved(amt(z)) >= target and (best is None or amt(z).sum() < best.sum()):
+        if achieved(amt(z)) >= target and (best is None or (amt(z) * wt).sum() < (best * wt).sum()):
             best = amt(z)
     return (best, True) if best is not None else (ub.copy(), False)
 
@@ -305,8 +371,13 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
                       tv_channel: str | None = None, tv_mode: str = "constant", tv_series: pd.DataFrame | None = None,
                       tv_min: float = 0.0, cpu: dict | None = None, cap: float = 1.5, caps: dict | None = None,
                       probability: float = 0.5, c_point: str = "third", n_draws: int = 300, name: str = "",
-                      floors: dict | None = None, use_mroi_floor: bool = True) -> dict:
-    """1 車種分の 2 パターンの試算（全媒体を目標期間の全週に毎週同じ額。期間より前の出稿は 0）。
+                      floors: dict | None = None, use_mroi_floor: bool = True, flight: str | None = None,
+                      flight_ch: dict | None = None, ad_target: float | None = None) -> dict:
+    """1 車種分の 2 パターンの試算（全媒体を出稿する週に毎週同じ額。期間より前の出稿は 0）。
+
+    flight: 出稿する月（全媒体共通。例 "4~9, 1"。空欄 = 目標期間の全週）。flight_ch={媒体: 月の指定} で媒体ごとに上書き。
+    出稿しない週も、それまでの出稿の持ち越しは効く（目標期間の最終週で打ち切り）。
+    ad_target: 広告で取る目標を実数で指定（このとき total_target・ad_share は表示用。なくてもよい）。
 
     A. ROI 最大: 媒体ごとに ROI 最大の水準の週次出稿 → 取れる来場と予算
     B. 目標達成: 広告で取る目標（全体目標 × 広告比率）を、達成確率 probability の水準で満たす最小の予算と配分
@@ -317,7 +388,7 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     週額の上限 = 過去の最大の週次出稿量 × cap（caps で媒体ごとに金額で指定も可）。
     毎週の最低出稿量: use_mroi_floor なら限界 ROI 最大の点（mroi_floors）。floors={媒体: 量（モデルの入力の単位）}
     で媒体ごとに上書き。最適化で減額しても、全週でこの水準以上は出稿する（TV は tv_min とのどちらか大きい方）。"""
-    if not 0 < ad_share <= 1:
+    if ad_target is None and not (ad_share is not None and 0 < ad_share <= 1):
         raise ValueError(f"広告比率は 0〜1 で指定してください（入力: {ad_share}）")
     tv_mode = {"固定": "plan", "プラン": "plan", "一定": "constant"}.get(tv_mode, tv_mode)
     opt_ch = list(channels)
@@ -335,7 +406,13 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     n = len(weeks)
     p = _draw_params(mmm, posterior, n_draws)
     D = len(p["beta"])
-    ad_target = float(total_target) * float(ad_share)
+    if ad_target is None:
+        ad_target = float(total_target) * float(ad_share)
+    else:
+        ad_target = float(ad_target)
+        tt = float(total_target) if total_target is not None else np.nan
+        ad_share = ad_target / tt if np.isfinite(tt) and tt > 0 else np.nan
+        total_target = tt
     q = 1 - float(probability)
     cpu = cpu or {}
     caps = caps or {}
@@ -374,8 +451,17 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     lb = np.array([fl[c][0] for c in opt_ch]) * cpu_v
     ub = np.maximum(ub, lb)
     roi_amt = np.array([lv[c][0] for c in opt_ch]) * cpu_v
+    # 出稿する週（月単位）。全媒体共通 → 媒体ごとの指定で上書き
+    base_on = parse_months(flight, weeks)
+    unknown_f = [c for c in (flight_ch or {}) if c not in opt_ch]
+    if unknown_f:
+        raise ValueError(f"媒体ごとの出稿月の媒体名が配分の対象にありません: {unknown_f}。対象: {opt_ch}")
+    masks = [parse_months((flight_ch or {})[c], weeks) if c in (flight_ch or {}) else base_on for c in opt_ch]
+    n_on = np.array([int(m.sum()) for m in masks], dtype=float)
+    off = n_on == 0  # 1 週も出稿しない媒体は 0 で固定
+    lb[off] = ub[off] = 0.0
     roi_amt = np.clip(np.maximum(roi_amt, lb), 0, ub)
-    f = _const_model(md, mmm, p, idx, cpu_v, n)
+    f = _const_model(md, mmm, p, idx, cpu_v, n, masks)
 
     def total(amts):
         return fixed + (np.sum(f(amts), axis=0) if len(idx) else 0.0)
@@ -398,26 +484,27 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
                          "週次出稿量": float(amts[k] / cpu_v[k]), "単位": unit, "週次出稿額": float(amts[k]),
                          "毎週の最低出稿量": float(lb[k] / cpu_v[k]), "毎週の最低出稿額": float(lb[k]),
                          "最低水準の根拠": fl[c][1],
-                         "期間の出稿額": float(amts[k] * n), "期間の出稿量": float(amts[k] / cpu_v[k] * n),
+                         "出稿月": month_label(masks[k], weeks), "出稿週数": int(n_on[k]),
+                         "期間の出稿額": float(amts[k] * n_on[k]), "期間の出稿量": float(amts[k] / cpu_v[k] * n_on[k]),
                          "増分来場（期間内）": float(alloc[k])})
         t = pd.DataFrame(rows)
         budget = float(t["期間の出稿額"].sum())
         med = float(np.median(draws))
         return {"key": key, "label": label, "table": t, "budget": budget, "ad_visits": med,
-                "total_visits": med / float(ad_share), "prob_target_met": float((draws >= ad_target).mean()),
+                "total_visits": med / float(ad_share) if np.isfinite(ad_share) and ad_share > 0 else np.nan, "prob_target_met": float((draws >= ad_target).mean()),
                 "visits_per_million": med / budget * 1e6 if budget > 0 else np.nan,
                 "cost_per_visit": budget / med if med > 0 else np.nan, "feasible": bool(feasible)}
 
     pa = pattern("A", "ROI最大（媒体ごと）", roi_amt)
     if len(idx):
-        b_amt, ok = _min_budget(achieved, lb, ub, ad_target)
+        b_amt, ok = _min_budget(achieved, lb, ub, ad_target, weight=n_on)
     else:
         b_amt, ok = np.zeros(0), achieved(np.zeros(0)) >= ad_target
     if not ok:
         log.warning("%s: 上限まで出稿しても目標に届きません", name)
     pb = pattern("B", "目標達成（最小の予算）", b_amt, ok)
     return {"name": name, "period_start": a, "period_end": b, "weeks": n, "total_target": float(total_target),
-            "ad_share": float(ad_share), "ad_target": ad_target, "probability": float(probability),
+            "ad_share": float(ad_share), "ad_target": ad_target, "flight": month_label(base_on, weeks), "probability": float(probability),
             "tv_mode": tv_mode if tv_channel else "", "tv_min": float(tv_min), "cap": cap, "c_point": c_point,
             "floors": {c: {"量": fl[c][0], "金額": float(lb[k]), "根拠": fl[c][1]} for k, c in enumerate(opt_ch)},
             "patterns": [pa, pb], "feasible": bool(ok),

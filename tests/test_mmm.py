@@ -1477,6 +1477,61 @@ def test_budget_two_patterns(tmp_path):
     assert (tv["週次出稿量"] >= 30 - 1e-6).all()
 
 
+def test_budget_flight_and_manual_target(tmp_path):
+    """出稿月（全媒体共通・媒体ごと）と、広告で取る目標の手入力。"""
+    from types import SimpleNamespace
+
+    from mmm.__main__ import main
+    from mmm.analysis import efficiency_zones
+    from mmm.mixplan import _const_model, _draw_params, channel_series_draws, parse_months, plan_two_patterns
+    from mmm.pipeline import run
+    from mmm.scenario import load_posterior
+
+    w = pd.date_range("2027-04-05", "2028-03-27", freq="7D")
+    assert parse_months("", w).all() and parse_months("4~9, 1", w).sum() == 31
+    assert parse_months("10~3", w).sum() == parse_months("2027-10~2028-03", w).sum() == 26
+    with pytest.raises(ValueError):
+        parse_months("13", w)
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    md = build_model_data(validate_dataframe(pd.read_csv(tmp_path / "d.csv"), cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    post = load_posterior(cfg.output_dir / "posterior.nc")
+    # 出稿しない週を含む系列でも、② の計算（channel_series_draws）と一致する
+    p = _draw_params(mmm, post, 50)
+    i = md.channel_names.index("search")
+    per_w = pd.date_range("2030-01-07", "2030-06-24", freq="7D")
+    m = parse_months("1~2, 5", per_w)
+    amt = float(md.cost[:, i].mean())
+    got = _const_model(md, mmm, p, [i], np.array([md.cpu[i]]), len(per_w), [m])(np.array([amt]))[0]
+    exp = channel_series_draws(md, mmm, p, i, np.where(m, amt / md.cpu[i], 0.0)).sum(axis=1)
+    assert got == pytest.approx(exp)
+
+    z = efficiency_zones(md, mmm, SimpleNamespace(posterior=post))
+    kw = dict(period=("2030-01-07", "2030-06-24"), channels=["search", "social"], tv_channel="tv", n_draws=120)
+    r = plan_two_patterns(md, mmm, post, z, total_target=None, ad_share=None, ad_target=500.0,
+                          flight="1~3", flight_ch={"social": "2"}, **kw)
+    assert r["ad_target"] == 500 and np.isnan(r["ad_share"])
+    for P in r["patterns"]:
+        t = P["table"].set_index("媒体")
+        n_tv = int(parse_months("1~3", per_w).sum())
+        assert t.loc["tv", "出稿週数"] == n_tv and t.loc["social", "出稿週数"] == int(parse_months("2", per_w).sum())
+        assert t.loc["tv", "期間の出稿額"] == pytest.approx(t.loc["tv", "週次出稿額"] * n_tv)
+        assert P["budget"] == pytest.approx(t["期間の出稿額"].sum()) and np.isnan(P["total_visits"])
+    B = r["patterns"][1]
+    if r["feasible"]:
+        assert B["ad_visits"] >= 500 * 0.99
+    pd.DataFrame({"車種": ["X", "Y"], "開始": ["2030-01-07"] * 2, "終了": ["2030-06-24"] * 2,
+                  "広告で取る目標": ["500", "1,000"], "出稿月": ["1~3", None]}).to_csv(tmp_path / "tg.csv", index=False)
+    assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg.csv"), "--patterns",
+                 "--channels", "search,social", "--flight", "4~6", "--flight-ch", "social=5"]) == 0
+    sm = pd.read_csv(cfg.output_dir / "budget_patterns_summary.csv")
+    assert list(sm["広告で取る目標"]) == [500, 500, 1000, 1000] and (sm["広告で取る目標の決め方"] == "手入力").all()
+    assert sm["出稿月"].iloc[0] == "2030-01〜2030-03" and sm["出稿月"].iloc[2] == "2030-04〜2030-06"
+
+
 def test_parse_plan_money_without_header():
     """見出しなしの縦長（日付<タブ>¥金額）と、¥・円・カンマ付きの金額を読める（YouTube のプランなど）。"""
     from mmm.plan_effects import parse_any_plan
