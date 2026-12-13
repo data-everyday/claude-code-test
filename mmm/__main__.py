@@ -459,6 +459,15 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
                     raise ValueError(f"{name}: 「全体目標」か「広告で取る目標」のどちらかを入れてください")
                 share, share_src = _ad_share(args, md, posterior, r, tg)
             flight = str(r["出稿月"]) if "出稿月" in tg.columns and pd.notna(r.get("出稿月")) else args.flight
+            # 媒体ごとの出稿月: 共通の指定 → 表の「媒体ごとの出稿月」→ 表の「TV出稿月」の順に上書き（車種ごと）
+            fch = _parse_flight_ch(args.flight_ch)
+            if "媒体ごとの出稿月" in tg.columns and pd.notna(r.get("媒体ごとの出稿月")):
+                fch.update(_parse_flight_ch(str(r["媒体ごとの出稿月"])))
+            if "TV出稿月" in tg.columns and pd.notna(r.get("TV出稿月")) and str(r["TV出稿月"]).strip():
+                fch[args.tv_channel] = str(r["TV出稿月"])
+            fixed_total = {}
+            if "TV総GRP" in tg.columns and pd.notna(r.get("TV総GRP")) and str(r["TV総GRP"]).strip():
+                fixed_total[args.tv_channel] = float(str(r["TV総GRP"]).replace(",", ""))
             tv_min = float(r["TV最低GRP"]) if "TV最低GRP" in tg.columns and pd.notna(r.get("TV最低GRP")) else args.tv_min
             cpu = dict(cpu0)
             if "TV単価" in tg.columns and pd.notna(r.get("TV単価")):
@@ -476,10 +485,12 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
                                     tv_mode=args.tv_mode, tv_series=series, tv_min=tv_min, cpu=cpu, cap=args.cap,
                                     probability=args.probability, c_point=args.c_point, name=name,
                                     floors=_parse_floor(args.floor), use_mroi_floor=not args.no_mroi_floor,
-                                    flight=flight, flight_ch=_parse_flight_ch(args.flight_ch),
+                                    flight=flight, flight_ch=fch, fixed_total=fixed_total or None,
                                     ad_target=float(r["広告で取る目標"]) if manual else None)
             res["ad_share_source"] = share_src
             results.append(res)
+            for w_ in res.get("warnings", []):
+                print(f"⚠ [{name}] {w_}")
             txt = " / ".join(f"{p['key']}: 予算 {p['budget']:,.0f} → 来場 {p['ad_visits']:,.0f}" for p in res["patterns"])
             how = ("手入力" if manual else f"全体 {res['total_target']:,.0f} × 広告貢献 {share:.1%}・{share_src}")
             print(f"[{name}] 広告で取る目標 {res['ad_target']:,.0f}（{how}）／出稿月 {res['flight']}: {txt}"

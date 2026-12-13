@@ -1530,6 +1530,20 @@ def test_budget_flight_and_manual_target(tmp_path):
     sm = pd.read_csv(cfg.output_dir / "budget_patterns_summary.csv")
     assert list(sm["広告で取る目標"]) == [500, 500, 1000, 1000] and (sm["広告で取る目標の決め方"] == "手入力").all()
     assert sm["出稿月"].iloc[0] == "2030-01〜2030-03" and sm["出稿月"].iloc[2] == "2030-04〜2030-06"
+    # 車種ごとの TV の出稿月・総 GRP（TV は最適化せず総 GRP を出稿週に均等割り。費用 = GRP × 単価）
+    pd.DataFrame({"車種": ["X", "Y"], "開始": ["2030-01-07"] * 2, "終了": ["2030-06-24"] * 2,
+                  "広告で取る目標": [500, 500], "TV出稿月": ["1~2, 5", "3"], "TV総GRP": ["900", None],
+                  "TV単価": [360000, 360000]}).to_csv(tmp_path / "tg2.csv", index=False)
+    assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg2.csv"), "--patterns",
+                 "--channels", "search,social"]) == 0
+    al = pd.read_csv(cfg.output_dir / "budget_patterns_allocation.csv")
+    tvx = al[(al["媒体"] == "tv") & (al["車種"] == "X")]
+    n_x = int(parse_months("1~2, 5", per_w).sum())
+    assert (tvx["扱い"] == "総量で固定").all() and (tvx["出稿週数"] == n_x).all()
+    assert tvx["期間の出稿量"].tolist() == pytest.approx([900, 900])
+    assert tvx["期間の出稿額"].tolist() == pytest.approx([900 * 360000] * 2)
+    tvy = al[(al["媒体"] == "tv") & (al["車種"] == "Y")]
+    assert (tvy["出稿週数"] == int(parse_months("3", per_w).sum())).all() and (tvy["扱い"] != "総量で固定").all()
 
 
 def test_parse_plan_money_without_header():

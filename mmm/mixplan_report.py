@@ -159,6 +159,8 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
         if not r["feasible"]:
             blocks.append(f'<div class="warn">⚠ 全媒体を上限（過去の最大の週次出稿 × {r["cap"]:g} 倍）まで出稿しても届きません'
                           f'（上限で取れる見込み {r["max_achievable"]:,.0f}{U}）。B は上限まで出した場合です。</div>')
+        for w_ in r.get("warnings", []):
+            blocks.append(f'<div class="warn">⚠ {html.escape(w_)}</div>')
         pb = r["patterns"][-1]
         if r["feasible"] and pb["ad_visits"] > r["ad_target"] * 1.01:
             blocks.append(f'<div class="warn">B は、毎週の最低出稿（限界 ROI 最大の点）だけで広告で取る目標を上回るため、'

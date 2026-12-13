@@ -255,7 +255,7 @@ def build_forecast_plan(*, weeks: int, grp_channel: str = "", grp_column: str = 
 
 
 # Colab ノートブックの版（ノートブック側の版がこれより古いと ① で注意を出す）
-NOTEBOOK_VERSIONS = {"cx5": "2026-12-11e"}
+NOTEBOOK_VERSIONS = {"cx5": "2026-12-13a"}
 
 
 def check_notebook_version(kind: str, version: str) -> str | None:
@@ -322,6 +322,19 @@ def parse_name_values(text: str) -> dict[str, float]:
             out[k] = parse_amount(m.group(2).rstrip(",，"))
     if str(text or "").strip() and not out:
         raise ValueError(f"「車種=数」で入力してください（例: CX-5=13000, CX-30=5000。入力: {text}）")
+    return out
+
+
+def parse_name_text(text: str) -> dict[str, str]:
+    """`CX-5: 4~5, 9~10 / CX-30: 5~6` → {"CX-5": "4~5, 9~10", "CX-30": "5~6"}（車種の区切りは / または ;）。"""
+    out = {}
+    t = str(text or "").replace("／", "/").replace("；", ";").replace(";", "/").replace("\n", "/")
+    for item in [x.strip() for x in t.split("/") if x.strip()]:
+        sep = next((c for c in (":", "：", "=", "＝") if c in item), None)
+        if sep is None:
+            raise ValueError(f"「車種: 月」で入力してください（例: CX-5: 4~5, 9~10 / CX-30: 5~6。入力: {item}）")
+        k, v = (x.strip() for x in item.split(sep, 1))
+        out[k] = v
     return out
 
 

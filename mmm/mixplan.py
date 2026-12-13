@@ -372,12 +372,14 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
                       tv_min: float = 0.0, cpu: dict | None = None, cap: float = 1.5, caps: dict | None = None,
                       probability: float = 0.5, c_point: str = "third", n_draws: int = 300, name: str = "",
                       floors: dict | None = None, use_mroi_floor: bool = True, flight: str | None = None,
-                      flight_ch: dict | None = None, ad_target: float | None = None) -> dict:
+                      flight_ch: dict | None = None, ad_target: float | None = None,
+                      fixed_total: dict | None = None) -> dict:
     """1 車種分の 2 パターンの試算（全媒体を出稿する週に毎週同じ額。期間より前の出稿は 0）。
 
     flight: 出稿する月（全媒体共通。例 "4~9, 1"。空欄 = 目標期間の全週）。flight_ch={媒体: 月の指定} で媒体ごとに上書き。
     出稿しない週も、それまでの出稿の持ち越しは効く（目標期間の最終週で打ち切り）。
     ad_target: 広告で取る目標を実数で指定（このとき total_target・ad_share は表示用。なくてもよい）。
+    fixed_total={媒体: 期間の総量（モデルの入力の単位。TV は GRP）}: その媒体は最適化せず、総量を出稿する週に均等に割る。
 
     A. ROI 最大: 媒体ごとに ROI 最大の水準の週次出稿 → 取れる来場と予算
     B. 目標達成: 広告で取る目標（全体目標 × 広告比率）を、達成確率 probability の水準で満たす最小の予算と配分
@@ -460,6 +462,21 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     n_on = np.array([int(m.sum()) for m in masks], dtype=float)
     off = n_on == 0  # 1 週も出稿しない媒体は 0 で固定
     lb[off] = ub[off] = 0.0
+    warns = []
+    fixed_ch = set()
+    for c, tot in (fixed_total or {}).items():
+        if c not in opt_ch:
+            raise ValueError(f"総量を固定する媒体が配分の対象にありません: {c}。対象: {opt_ch}")
+        k = opt_ch.index(c)
+        if n_on[k] == 0:
+            raise ValueError(f"{c}: 総量 {tot:,.0f} を固定していますが、出稿する週がありません（出稿月を確認してください）")
+        wk = float(tot) / n_on[k]
+        lb[k] = ub[k] = wk * cpu_v[k]
+        fixed_ch.add(c)
+        hist = float(md.spend[:, idx[k]].max())
+        if wk > hist * cap:
+            warns.append(f"{c}: 週 {wk:,.0f}{md.units[idx[k]] or '円'} は推定データの最大の週（{hist:,.0f}）の "
+                         f"{wk / hist:.1f} 倍です。飽和曲線の実績の範囲外のため、効果の見込みは外挿になります")
     roi_amt = np.clip(np.maximum(roi_amt, lb), 0, ub)
     f = _const_model(md, mmm, p, idx, cpu_v, n, masks)
 
@@ -480,7 +497,9 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
             i = idx[k]
             unit = md.units[i] or "円"
             at_floor = lb[k] > 0 and amts[k] <= lb[k] * (1 + 1e-6)
-            rows.append({"媒体": c, "扱い": (lv[c][1] if key == "A" else "最適化") + ("（最低水準）" if at_floor else ""),
+            how = ("総量で固定" if c in fixed_ch else
+                   (lv[c][1] if key == "A" else "最適化") + ("（最低水準）" if at_floor else ""))
+            rows.append({"媒体": c, "扱い": how,
                          "週次出稿量": float(amts[k] / cpu_v[k]), "単位": unit, "週次出稿額": float(amts[k]),
                          "毎週の最低出稿量": float(lb[k] / cpu_v[k]), "毎週の最低出稿額": float(lb[k]),
                          "最低水準の根拠": fl[c][1],
@@ -507,5 +526,5 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
             "ad_share": float(ad_share), "ad_target": ad_target, "flight": month_label(base_on, weeks), "probability": float(probability),
             "tv_mode": tv_mode if tv_channel else "", "tv_min": float(tv_min), "cap": cap, "c_point": c_point,
             "floors": {c: {"量": fl[c][0], "金額": float(lb[k]), "根拠": fl[c][1]} for k, c in enumerate(opt_ch)},
-            "patterns": [pa, pb], "feasible": bool(ok),
+            "patterns": [pa, pb], "feasible": bool(ok), "warnings": warns,
             "max_achievable": achieved(ub) if len(idx) else achieved(np.zeros(0)), "n_train": int(len(md.y))}
