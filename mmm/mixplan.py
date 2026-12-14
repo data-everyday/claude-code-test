@@ -522,15 +522,27 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
             i = idx[k]
             unit = md.units[i] or "円"
             at_floor = lb[k] > 0 and amts[k] <= lb[k] * (1 + 1e-6)
+            at_cap = ub[k] > lb[k] and amts[k] >= ub[k] * (1 - 1e-6)
             how = ("総量で固定" if c in fixed_ch else
-                   (lv[c][1] if key == "A" else "最適化") + ("（最低水準）" if at_floor else ""))
+                   (lv[c][1] if key == "A" else "最適化") + ("（最低水準）" if at_floor else "")
+                   + ("（上限）" if at_cap else ""))
+            # 限界 ROI: その週額から、出稿週の週額を少し増やしたときの、追加 100 万円あたりの追加来場（平均）
+            mroi = np.nan
+            if n_on[k] > 0 and c not in fixed_ch:
+                dlt = max(amts[k], ub[k], 1.0) * 1e-3
+                up = amts.copy()
+                up[k] += dlt
+                mroi = float((f(up)[k] - per[k]).mean() / (dlt * n_on[k]) * 1e6)
             rows.append({"媒体": c, "扱い": how,
                          "週次出稿量": float(amts[k] / cpu_v[k]), "単位": unit, "週次出稿額": float(amts[k]),
                          "毎週の最低出稿量": float(lb[k] / cpu_v[k]), "毎週の最低出稿額": float(lb[k]),
                          "最低水準の根拠": fl[c][1],
                          "出稿月": month_label(masks[k], weeks), "出稿週数": int(n_on[k]),
                          "期間の出稿額": float(amts[k] * n_on[k]), "期間の出稿量": float(amts[k] / cpu_v[k] * n_on[k]),
-                         "増分来場（期間内）": float(alloc[k])})
+                         "増分来場（期間内）": float(alloc[k]),
+                         "限界ROI（追加100万円あたりの来場）": mroi,
+                         "週額の上限": float(ub[k]), "過去の最大の週額": float(md.spend[:, i].max() * cpu_v[k]),
+                         "過去の平均の週額": float(md.spend[:, i].mean() * cpu_v[k])})
         t = pd.DataFrame(rows)
         budget = float(t["期間の出稿額"].sum())
         med = float(np.median(draws))
