@@ -468,6 +468,9 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
             fixed_total = {}
             if "TV総GRP" in tg.columns and pd.notna(r.get("TV総GRP")) and str(r["TV総GRP"]).strip():
                 fixed_total[args.tv_channel] = float(str(r["TV総GRP"]).replace(",", ""))
+            if args.tv_mode == "plan" and (args.tv_channel in fch or fixed_total):
+                raise ValueError(f"{name}: TV を「プランで固定」にしているときは、TV の出稿月・総 GRP は使いません"
+                                 "（TV は週次 GRP プランのファイルで決まります）。どちらか一方にしてください")
             tv_min = float(r["TV最低GRP"]) if "TV最低GRP" in tg.columns and pd.notna(r.get("TV最低GRP")) else args.tv_min
             cpu = dict(cpu0)
             if "TV単価" in tg.columns and pd.notna(r.get("TV単価")):
