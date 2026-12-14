@@ -85,6 +85,9 @@ def main(argv=None) -> int:
     p_mx.add_argument("--flight-ch", default="",
                       help="媒体ごとの出稿月（例: youtube=4~6; tv=4~9,1。指定した媒体だけ共通の出稿月を上書き）")
     p_mx.add_argument("--no-mroi-floor", action="store_true", help="限界 ROI 最大の点を毎週の最低出稿にしない")
+    p_mx.add_argument("--tv-campaign-min", type=float, default=0.0,
+                      help="TV の 1 キャンペーン（出稿週が続く区間）あたりの最低 GRP（例: 1050）。毎週の下限 = これ ÷ キャンペーンの週数"
+                           "（最も短いキャンペーンで決まる）。目標の表の「TVキャンペーン最低GRP」列が優先")
     p_mx.add_argument("--tv-min", type=float, default=0.0, help="TV の週の最低 GRP（TV をゼロにしない制約。目標の表の「TV最低GRP」列が優先）")
     p_mx.add_argument("--cpu", help="1 単位あたりの費用の上書き（例: tv=800000。目標の表の「TV単価」列が TV に優先）")
     p_mx.add_argument("--c-point", choices=["third", "zero"], default="third",
@@ -468,6 +471,8 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
             fixed_total = {}
             if "TV総GRP" in tg.columns and pd.notna(r.get("TV総GRP")) and str(r["TV総GRP"]).strip():
                 fixed_total[args.tv_channel] = float(str(r["TV総GRP"]).replace(",", ""))
+            camp_min = (float(r["TVキャンペーン最低GRP"]) if "TVキャンペーン最低GRP" in tg.columns
+                        and pd.notna(r.get("TVキャンペーン最低GRP")) else args.tv_campaign_min)
             if args.tv_mode == "plan" and (args.tv_channel in fch or fixed_total):
                 raise ValueError(f"{name}: TV を「プランで固定」にしているときは、TV の出稿月・総 GRP は使いません"
                                  "（TV は週次 GRP プランのファイルで決まります）。どちらか一方にしてください")
@@ -489,6 +494,7 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
                                     probability=args.probability, c_point=args.c_point, name=name,
                                     floors=_parse_floor(args.floor), use_mroi_floor=not args.no_mroi_floor,
                                     flight=flight, flight_ch=fch, fixed_total=fixed_total or None,
+                                    tv_campaign_min=camp_min,
                                     ad_target=float(r["広告で取る目標"]) if manual else None)
             res["ad_share_source"] = share_src
             results.append(res)

@@ -267,6 +267,21 @@ def mroi_floors(md: ModelData, zones: pd.DataFrame, channels: list[str]) -> dict
     return out
 
 
+def campaign_runs(mask) -> list[tuple[int, int]]:
+    """出稿する週が続く区間（キャンペーン）の [開始, 終了) の一覧。"""
+    m = np.asarray(mask, dtype=bool)
+    out, start = [], None
+    for t, v in enumerate(m):
+        if v and start is None:
+            start = t
+        if not v and start is not None:
+            out.append((start, t))
+            start = None
+    if start is not None:
+        out.append((start, len(m)))
+    return out
+
+
 def parse_months(text, weeks: pd.DatetimeIndex) -> np.ndarray:
     """出稿する月の指定 → 週ごとの出稿の有無（週の初日の月で判定）。空欄 = 全週。
     例: "4~9, 1"（月の番号。10~3 のように年をまたいでも可）、"2027-04~2027-09, 2028-01"、"4月,5月"。"""
@@ -373,12 +388,14 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
                       probability: float = 0.5, c_point: str = "third", n_draws: int = 300, name: str = "",
                       floors: dict | None = None, use_mroi_floor: bool = True, flight: str | None = None,
                       flight_ch: dict | None = None, ad_target: float | None = None,
-                      fixed_total: dict | None = None) -> dict:
+                      fixed_total: dict | None = None, tv_campaign_min: float = 0.0) -> dict:
     """1 車種分の 2 パターンの試算（全媒体を出稿する週に毎週同じ額。期間より前の出稿は 0）。
 
     flight: 出稿する月（全媒体共通。例 "4~9, 1"。空欄 = 目標期間の全週）。flight_ch={媒体: 月の指定} で媒体ごとに上書き。
     出稿しない週も、それまでの出稿の持ち越しは効く（目標期間の最終週で打ち切り）。
     ad_target: 広告で取る目標を実数で指定（このとき total_target・ad_share は表示用。なくてもよい）。
+    tv_campaign_min: TV の 1 キャンペーン（出稿する週が続く区間）あたりの最低 GRP。毎週の下限 = これ ÷ キャンペーンの週数
+    （TV は全キャンペーンで毎週同じ GRP なので、最も短いキャンペーンで決まる）。
     fixed_total={媒体: 期間の総量（モデルの入力の単位。TV は GRP）}: その媒体は最適化せず、総量を出稿する週に均等に割る。
 
     A. ROI 最大: 媒体ごとに ROI 最大の水準の週次出稿 → 取れる来場と予算
@@ -444,15 +461,6 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     lv = roi_levels(md, zones, opt_ch, c_point)
     ub = np.array([float(caps.get(c, cap * float(md.spend[:, i].max()) * cv))
                    for c, i, cv in zip(opt_ch, idx, cpu_v)])
-    fl = mroi_floors(md, zones, opt_ch) if use_mroi_floor else {c: (0.0, "なし") for c in opt_ch}
-    for c, v in (floors or {}).items():
-        if c in fl:
-            fl[c] = (float(v), "指定")
-    if tv_channel in fl and float(tv_min) > fl[tv_channel][0]:
-        fl[tv_channel] = (float(tv_min), "TV最低GRP")
-    lb = np.array([fl[c][0] for c in opt_ch]) * cpu_v
-    ub = np.maximum(ub, lb)
-    roi_amt = np.array([lv[c][0] for c in opt_ch]) * cpu_v
     # 出稿する週（月単位）。全媒体共通 → 媒体ごとの指定で上書き
     base_on = parse_months(flight, weeks)
     unknown_f = [c for c in (flight_ch or {}) if c not in opt_ch]
@@ -460,6 +468,23 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
         raise ValueError(f"媒体ごとの出稿月の媒体名が配分の対象にありません: {unknown_f}。対象: {opt_ch}")
     masks = [parse_months((flight_ch or {})[c], weeks) if c in (flight_ch or {}) else base_on for c in opt_ch]
     n_on = np.array([int(m.sum()) for m in masks], dtype=float)
+    fl = mroi_floors(md, zones, opt_ch) if use_mroi_floor else {c: (0.0, "なし") for c in opt_ch}
+    for c, v in (floors or {}).items():
+        if c in fl:
+            fl[c] = (float(v), "指定")
+    if tv_channel in fl and float(tv_min) > fl[tv_channel][0]:
+        fl[tv_channel] = (float(tv_min), "TV最低GRP")
+    campaigns = []
+    if tv_channel in fl and tv_campaign_min and float(tv_campaign_min) > 0:
+        runs = campaign_runs(masks[opt_ch.index(tv_channel)])
+        campaigns = [{"開始": weeks[a], "終了": weeks[b - 1], "週数": b - a} for a, b in runs]
+        if runs:
+            v = max(float(tv_campaign_min) / (b - a) for a, b in runs)  # 最も短いキャンペーンで決まる
+            if v > fl[tv_channel][0]:
+                fl[tv_channel] = (v, f"キャンペーンあたり {float(tv_campaign_min):,.0f}GRP ÷ 最短 {min(b - a for a, b in runs)} 週")
+    lb = np.array([fl[c][0] for c in opt_ch]) * cpu_v
+    ub = np.maximum(ub, lb)
+    roi_amt = np.array([lv[c][0] for c in opt_ch]) * cpu_v
     off = n_on == 0  # 1 週も出稿しない媒体は 0 で固定
     lb[off] = ub[off] = 0.0
     warns = []
@@ -525,6 +550,7 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     return {"name": name, "period_start": a, "period_end": b, "weeks": n, "total_target": float(total_target),
             "ad_share": float(ad_share), "ad_target": ad_target, "flight": month_label(base_on, weeks), "probability": float(probability),
             "tv_mode": tv_mode if tv_channel else "", "tv_min": float(tv_min), "cap": cap, "c_point": c_point,
+            "use_mroi_floor": bool(use_mroi_floor), "tv_campaign_min": float(tv_campaign_min or 0), "tv_campaigns": campaigns,
             "floors": {c: {"量": fl[c][0], "金額": float(lb[k]), "根拠": fl[c][1]} for k, c in enumerate(opt_ch)},
             "patterns": [pa, pb], "feasible": bool(ok), "warnings": warns,
             "max_achievable": achieved(ub) if len(idx) else achieved(np.zeros(0)), "n_train": int(len(md.y))}

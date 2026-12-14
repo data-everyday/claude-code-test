@@ -159,11 +159,14 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
         if not r["feasible"]:
             blocks.append(f'<div class="warn">⚠ 全媒体を上限（過去の最大の週次出稿 × {r["cap"]:g} 倍）まで出稿しても届きません'
                           f'（上限で取れる見込み {r["max_achievable"]:,.0f}{U}）。B は上限まで出した場合です。</div>')
+        if r.get("tv_campaigns"):
+            camp = "、".join(f'{c["開始"]:%Y-%m-%d}〜（{c["週数"]}週）' for c in r["tv_campaigns"])
+            blocks.append(f'<p class="muted">TV のキャンペーン（最低 {r["tv_campaign_min"]:,.0f} GRP/キャンペーン）：{camp}</p>')
         for w_ in r.get("warnings", []):
             blocks.append(f'<div class="warn">⚠ {html.escape(w_)}</div>')
         pb = r["patterns"][-1]
         if r["feasible"] and pb["ad_visits"] > r["ad_target"] * 1.01:
-            blocks.append(f'<div class="warn">B は、毎週の最低出稿（限界 ROI 最大の点）だけで広告で取る目標を上回るため、'
+            blocks.append(f'<div class="warn">B は、毎週の最低出稿（下限）だけで広告で取る目標を上回るため、'
                           f'最低出稿の予算になっています（見込み {pb["ad_visits"]:,.0f}{U} ＞ 目標 {r["ad_target"]:,.0f}{U}）。</div>')
         for pt in r["patterns"]:
             t = pt["table"].copy()
@@ -184,6 +187,16 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
     elif r0.get("tv_mode") == "constant":
         tv_txt = ("TV も毎週一定の GRP として配分しています" +
                   (f"（週 {r0.get('tv_min', 0):,.0f} GRP 以上）" if r0.get("tv_min", 0) > 0 else "") + "。")
+    if r0.get("use_mroi_floor", True):
+        floor_txt = ("<br><b>毎週の最低出稿</b>：各媒体、限界 ROI（追加 1 円あたりの来場）が最大になる点（飽和曲線の変曲点）までは、"
+                     "全週で必ず出稿します（C 字の媒体は最低なし）。各媒体の水準は表の「毎週の最低出稿量・額」の列です。")
+    else:
+        floor_txt = ("<br><b>毎週の最低出稿</b>：なし（限界 ROI 最大の点までの下限は使っていません。"
+                     "目標に届けば、それ以上は出稿しません）。")
+    if r0.get("tv_campaign_min", 0) > 0:
+        floor_txt += (f"<br><b>TV の最低ライン</b>：1 キャンペーン（TV の出稿月が続く区間）あたり {r0['tv_campaign_min']:,.0f} GRP。"
+                      "毎週の下限 = これ ÷ キャンペーンの週数。TV は全キャンペーンで毎週同じ GRP のため、"
+                      "最も短いキャンペーンで決まり、長いキャンペーンは最低ラインより多くなります（各車種の表の「最低水準の根拠」）。")
     page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FY Budget Two Patterns</title><style>{CSS}</style></head><body><main>
@@ -195,9 +208,7 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
 <br><b>A. ROI 最大</b>：媒体ごとに、平均 ROI（来場 ÷ 出稿）が最大になる週次出稿（S 字の媒体）。C 字の媒体は ROI 最大が出稿 0 になるため、
 {'最大効果の 1/3 に達する出稿（効率が大きく鈍化しない範囲の目安）' if r0.get('c_point', 'third') == 'third' else '0'} としています。
 効率を重視した場合に取れる来場と予算です。
-<br><b>毎週の最低出稿</b>：各媒体、限界 ROI（追加 1 円あたりの来場）が最大になる点（飽和曲線の変曲点）までは、全週で必ず出稿します。
-そこまでは出稿を増やすほど効率が上がるため、最適化で減額する場合もこの水準は下回りません（C 字の媒体は最低なし）。
-各媒体の水準は表の「毎週の最低出稿量・額」の列です。
+{floor_txt}
 <br><b>B. 目標達成</b>：広告で取る目標（全体目標 × 広告貢献の割合）を、達成確率 {r0.get('probability', 0.5):.0%} の水準で満たす最小の予算と配分。
 目標が A の来場より大きいと、効率の落ちる水準まで出稿を増やすため、<b>ROI（100 万円あたりの来場）は A より下がります</b>。
 目標の達成を保証するものではありません。

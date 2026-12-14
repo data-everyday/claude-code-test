@@ -1542,6 +1542,20 @@ def test_budget_flight_and_manual_target(tmp_path):
     assert (tvx["扱い"] == "総量で固定").all() and (tvx["出稿週数"] == n_x).all()
     assert tvx["期間の出稿量"].tolist() == pytest.approx([900, 900])
     assert tvx["期間の出稿額"].tolist() == pytest.approx([900 * 360000] * 2)
+    # TV のキャンペーンあたり最低 GRP（毎週の下限 = 最低 ÷ 最も短いキャンペーンの週数）、限界 ROI の下限なし
+    from mmm.mixplan import campaign_runs
+    assert campaign_runs([0, 1, 1, 0, 1, 0, 1, 1, 1]) == [(1, 3), (4, 5), (6, 9)]
+    r3 = plan_two_patterns(md, mmm, post, z, total_target=None, ad_share=None, ad_target=1.0,
+                           flight_ch={"tv": "1~2, 5"}, tv_campaign_min=1050, use_mroi_floor=False, **kw)
+    runs = campaign_runs(parse_months("1~2, 5", per_w))
+    wk_min = max(1050 / (b - a) for a, b in runs)
+    for P in r3["patterns"]:
+        t3 = P["table"].set_index("媒体")
+        assert t3.loc["tv", "毎週の最低出稿量"] == pytest.approx(wk_min) and t3.loc["tv", "週次出稿量"] >= wk_min - 1e-6
+        assert t3.loc[["search", "social"], "毎週の最低出稿量"].eq(0).all()
+    B3 = r3["patterns"][1]["table"].set_index("媒体")
+    assert B3.loc[["search", "social"], "週次出稿額"].max() < 1e-3  # 目標が小さければデジタルは 0 まで下がる
+
     tvy = al[(al["媒体"] == "tv") & (al["車種"] == "Y")]
     assert (tvy["出稿週数"] == int(parse_months("3", per_w).sum())).all() and (tvy["扱い"] != "総量で固定").all()
 
