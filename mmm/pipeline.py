@@ -86,6 +86,11 @@ def run(cfg: Config) -> dict:
             ext_cols.append(col)
         dec.insert(dec.columns.get_loc("baseline") + 1, "base_excl_external",
                    dec["baseline"] - dec[ext_cols].sum(axis=1))
+    try:
+        fshares = analysis.factor_shares(dec, analysis.parse_share_periods(cfg.share_periods))
+    except ValueError as e:  # 集計期間がデータの範囲外など → 全期間だけで続行
+        log.warning("要因別の貢献割合: %s（全期間のみ集計します）", e)
+        fshares = analysis.factor_shares(dec)
     settings = analysis.model_settings(cfg, md, mmm)
     params_df = analysis.estimated_params(md, mmm, fit)
     cp_dates = list(md.dates.iloc[md.changepoint_index]) if len(md.changepoint_index) else []
@@ -105,6 +110,7 @@ def run(cfg: Config) -> dict:
         scen.to_csv(out / "scenarios.csv", index=False)
     summ.to_csv(out / "channel_summary.csv", index=False)
     dec.to_csv(out / "decomposition.csv", index=False)
+    fshares.to_csv(out / "factor_shares.csv", index=False, encoding="utf-8-sig")
     pred.to_csv(out / "predictions.csv", index=False)
     metrics.to_csv(out / "fit_metrics.csv", index=False)
     curves.to_csv(out / "response_curves.csv", index=False)
@@ -156,6 +162,7 @@ def run(cfg: Config) -> dict:
                  sat_levels=sat_levels, cpa_levels=cpa_df,
                  controls=(ctl_sum, ctl_weekly), settings=settings, params=params_df,
                  opt_min=opt_min, share_ci=share_ci, zones=zones, roi_sim=roi_sim,
+                 factor_shares=fshares,
                  ext_cols=ext_cols if cfg.decomp_show_external else [])
     log.info("レポート出力: %s", report_path)
 

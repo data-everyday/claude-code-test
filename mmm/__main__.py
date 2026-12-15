@@ -116,6 +116,12 @@ def main(argv=None) -> int:
     p_sh.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
     p_sh.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
 
+    p_fs = sub.add_parser("shares", help="要因別の貢献割合（広告・休日イベント・新車期間・ベースライン）を期間ごとに集計（再推定なし）")
+    p_fs.add_argument("--config", default="mmm_config.yaml")
+    p_fs.add_argument("--period", default="", help="集計期間（全期間に追加。例: 2025-09~2025-11。複数は , 区切り）")
+    p_fs.add_argument("--decomposition", help="decomposition.csv のパス（省略時は output.dir/decomposition.csv）")
+    p_fs.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
+
     p_s = sub.add_parser("sample-data", help="動作確認用の合成データを生成")
     p_s.add_argument("--out", default="data/sample_mmm.csv")
     p_s.add_argument("--weeks", type=int, default=156)
@@ -155,6 +161,8 @@ def main(argv=None) -> int:
         return _mixplan(cfg, args)
     if args.cmd == "shift":
         return _shift(cfg, args)
+    if args.cmd == "shares":
+        return _shares(cfg, args)
 
     from .pipeline import run
 
@@ -164,6 +172,31 @@ def main(argv=None) -> int:
     if result["diagnostics"]["warnings"]:
         print("\n[収束警告]\n" + "\n".join(result["diagnostics"]["warnings"]))
     print(f"\nレポート: {result['report']}")
+    return 0
+
+
+def _shares(cfg, args) -> int:
+    from pathlib import Path
+
+    import pandas as pd
+
+    from .analysis import factor_shares, factor_shares_wide, parse_share_periods
+    from .report import build_shares_report
+
+    out = Path(cfg.output_dir)
+    src = Path(args.decomposition) if args.decomposition else out / "decomposition.csv"
+    if not src.exists():
+        raise SystemExit(f"{src} がありません。先に推定（run）を実行してください")
+    periods = parse_share_periods(args.period) if args.period.strip() else parse_share_periods(cfg.share_periods)
+    fs = factor_shares(pd.read_csv(src), periods)
+    out.mkdir(parents=True, exist_ok=True)
+    fs.to_csv(out / "factor_shares.csv", index=False, encoding="utf-8-sig")
+    w = factor_shares_wide(fs)
+    for c in w.columns[1:]:
+        w[c] = [f"{v:.1%}" for v in w[c]]
+    print(w.to_string(index=False))
+    build_shares_report(out / "factor_shares.html", cfg=cfg, fs=fs)
+    print(f"出力: {out / 'factor_shares.csv'} / {out / 'factor_shares.html'}")
     return 0
 
 

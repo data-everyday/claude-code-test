@@ -84,6 +84,7 @@ class Config:
     roi_sim_start: str | None = None  # ROI 最適な出稿を続けた場合の推移の開始週（None = 学習データの翌週）
     roi_sim_weeks: int = 52  # その週数
     decomp_show_external: bool = True  # 貢献度分解に外部要因（コントロール・イベント）を分けて表示
+    share_periods: list[str] = field(default_factory=list)  # 要因別の貢献割合を集計する期間（全期間に追加。例 "2025-09~2025-11"）
     scenarios: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -262,6 +263,17 @@ def parse_events(spec) -> tuple[list[dict[str, Any]], str]:
     return out, anchor
 
 
+def _share_periods(v) -> list[str]:
+    """report.share_periods: 文字列（, ; / 区切り）かリスト。形式の確認もここで行う。"""
+    if not v:
+        return []
+    items = [str(x) for x in v] if isinstance(v, (list, tuple)) else \
+        [x for x in str(v).replace(";", ",").replace("/", ",").split(",") if x.strip()]
+    from .analysis import parse_share_periods
+    parse_share_periods(items)
+    return [x.strip() for x in items]
+
+
 def load_config(path: str | Path, overrides: dict[str, Any] | None = None) -> Config:
     path = Path(path)
     with open(path, encoding="utf-8") as f:
@@ -426,6 +438,7 @@ def load_config(path: str | Path, overrides: dict[str, Any] | None = None) -> Co
         cpa_lines_auto=bool(_get(raw, "report.cpa_lines_auto", True)),
         roi_per=_roi_per(_get(raw, "report.roi_per")),
         roi_sim_start=_date_or_none(_get(raw, "report.roi_sim_start")),
+        share_periods=_share_periods(_get(raw, "report.share_periods")),
         roi_sim_weeks=int(_get(raw, "report.roi_sim_weeks", 52) or 52),
         start_date=_date_or_none(_get(raw, "data.start_date")),
         end_date=_date_or_none(_get(raw, "data.end_date")),

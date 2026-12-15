@@ -920,6 +920,45 @@ details.app[open]>summary .tog::before{content:"▼ 閉じる"}
 """
 
 
+
+def factor_shares_html(fs: pd.DataFrame | None, K: str, U: str = "") -> str:
+    """要因別の貢献割合（大分類）のセクション。fs = analysis.factor_shares の結果。"""
+    if fs is None or not len(fs):
+        return ""
+    from .analysis import factor_shares_wide
+    w = factor_shares_wide(fs)
+    periods = list(w.columns[1:])
+    tot = fs[fs["大分類"] == "合計"].set_index("期間")["KPI実績の合計"]
+    head = pd.DataFrame({"要因": [f"{K}の実績の合計"], **{p: [f"{tot[p]:,.0f}{U}"] for p in periods}})
+    body = w.copy()
+    for p in periods:
+        body[p] = [("" if pd.isna(v) else f"{v:.1%}") for v in body[p]]
+    return (f'<h2>要因別の貢献割合（大分類）</h2><p class="muted">'
+            f'{K}の実績の合計を 100% としたときの、要因ごとの貢献の割合です（推定の平均値）。'
+            '<b>広告</b> = 各媒体の貢献の合計（冒頭の広告貢献シェアと同じ計算）。'
+            '<b>休日・イベント</b> = 年末年始・GW・お盆・SW の週の上乗せ（該当しない週との差）。'
+            '新車期間などの任意のイベント・コントロール変数はそれぞれ 1 行で示します（価格などの連続の変数は期間平均との差なので、全期間ではほぼ 0%）。'
+            '<b>ベースライン・季節性</b> = 切片・トレンド・季節性など、上のどれにも当てはまらない部分。'
+            '<b>実績と予測の差</b> = モデルで説明できなかった残り（実績 − 予測）。合計は 100% です。'
+            '期間を指定した列は、その期間に含まれる週だけで同じ計算をしたものです（期間によって割合は変わります）。</p>'
+            f'<div class="scroll">{_table(pd.concat([head, body], ignore_index=True))}</div>')
+
+
+def build_shares_report(path, *, cfg, fs: pd.DataFrame) -> None:
+    """要因別の貢献割合だけのページ（保存済みの decomposition.csv から作る。再推定なし）。"""
+    from datetime import datetime
+    K, U = html.escape(cfg.kpi_name), html.escape(cfg.kpi_unit)
+    page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Factor shares</title><style>{CSS}</style></head><body><main>
+<h1>要因別の貢献割合</h1>
+<p class="muted">生成日時 {datetime.now():%Y-%m-%d %H:%M} ／ KPI {K}。保存済みの推定結果（貢献度分解）から集計しています。</p>
+{factor_shares_html(fs, K, U)}
+</main></body></html>"""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)
+
+
 def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnostics,
                  opt: dict | None, holdout_metrics: pd.DataFrame | None,
                  scenarios: pd.DataFrame | None = None, baseline: pd.DataFrame | None = None,
@@ -937,7 +976,8 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                  opt_min: dict | None = None,
                  share_ci: dict | None = None,
                  ext_cols: list | None = None,
-                 zones: pd.DataFrame | None = None, roi_sim: pd.DataFrame | None = None) -> None:
+                 zones: pd.DataFrame | None = None, roi_sim: pd.DataFrame | None = None,
+                 factor_shares: pd.DataFrame | None = None) -> None:
     IL = interval_label()
     set_units(summ)
     set_x_tick_step(getattr(cfg, "x_tick_step", {}))
@@ -1506,6 +1546,8 @@ KPI（目的変数）{K}（列名 {html.escape(cfg.target_column)}）／ チャ�
 <h2>貢献度分解</h2>
 {decomp_note}
 {fig_decomp(dec, channels, ext_cols)}
+
+{factor_shares_html(factor_shares, K, U)}
 
 <h2>出稿割合と広告による増分{K}の内訳</h2>
 <p class="muted">ネイビー：広告費全体に占める各チャネルの出稿金額の割合（合計 100%）。

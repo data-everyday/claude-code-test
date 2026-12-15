@@ -110,7 +110,7 @@ def build_config(*, csv_path: str, date_column: str, target_column: str, channel
                  delayed_peak_max: float = 0,
                  cpa_lines_per_channel: str = "", saturation_default: str = "auto",
                  saturation_per_channel: str = "", minimize_spend: bool = True,
-                 kpi_target_ratio: float = 1.0, **old_kwargs) -> dict:
+                 kpi_target_ratio: float = 1.0, share_periods: str = "", **old_kwargs) -> dict:
     """フォーム値 → mmm_config.yaml と同じ構造の dict。CSV の列も検証する。"""
     if old_kwargs:
         raise ValueError(
@@ -186,6 +186,7 @@ def build_config(*, csv_path: str, date_column: str, target_column: str, channel
                    "roi_sim_start": (roi_sim_start or "").strip() or None, "roi_sim_weeks": int(roi_sim_weeks),
                    "saturation_table_step": {k: v for k, v in parse_kv(saturation_table_step).items() if v > 0},
                    "x_tick_step": parse_amount_kv(x_tick_step),
+                   "share_periods": (share_periods or "").strip() or None,
                    "cpa_lines_per_channel": {e["name"]: [float(x) for x in e["periods"]]
                                              for e in parse_custom_events(cpa_lines_per_channel)}},
         "economics": ({"value_per_kpi": float(value_per_kpi), "gross_margin": float(gross_margin)}
@@ -255,7 +256,7 @@ def build_forecast_plan(*, weeks: int, grp_channel: str = "", grp_column: str = 
 
 
 # Colab ノートブックの版（ノートブック側の版がこれより古いと ① で注意を出す）
-NOTEBOOK_VERSIONS = {"cx5": "2026-12-15a"}
+NOTEBOOK_VERSIONS = {"cx5": "2026-12-15b"}
 
 
 def check_notebook_version(kind: str, version: str) -> str | None:

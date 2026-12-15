@@ -1584,3 +1584,39 @@ def test_x_tick_step(tmp_path):
     assert cfg.x_tick_step == {"search": 1e7}
     labs = [_money_tick(v) for v in (0, 1e7, 2e7, 1e8)]
     assert labs in (["0", "1000万", "2000万", "1億"], ["0", "10M", "20M", "100M"])
+
+
+def test_factor_shares(tmp_path):
+    """要因別の貢献割合：期間ごとに合計 100%、広告は冒頭の広告貢献シェアと一致、shares コマンドで再推定なしに集計。"""
+    from mmm.__main__ import main
+    from mmm.analysis import factor_shares, parse_share_periods
+    from mmm.pipeline import run
+
+    _write_cfg(tmp_path)
+    d = pd.to_datetime(pd.read_csv(tmp_path / "d.csv")["date"])
+    mid = d.iloc[len(d) // 2]
+    per = f"{mid:%Y-%m}~{(mid + pd.DateOffset(months=2)):%Y-%m}"
+    path = _write_cfg(tmp_path, f"optimization: {{enabled: false}}\nreport: {{share_periods: '{per}'}}\n")
+    cfg = load_config(path)
+    assert cfg.share_periods == [per]
+    run(cfg)
+    fs = pd.read_csv(cfg.output_dir / "factor_shares.csv")
+    assert fs["期間"].nunique() == 2
+    top = fs[(fs["階層"] == 0) & (fs["大分類"] != "合計")]
+    np.testing.assert_allclose(top.groupby("期間")["割合"].sum().to_numpy(), 1.0, atol=1e-9)
+    summ = pd.read_csv(cfg.output_dir / "channel_summary.csv")
+    dec = pd.read_csv(cfg.output_dir / "decomposition.csv")
+    full = fs[fs["期間"].str.startswith("全期間")]
+    ad = full[(full["大分類"] == "広告") & (full["階層"] == 0)]["割合"].iloc[0]
+    assert abs(ad - summ["contribution_mean"].sum() / dec["actual"].sum()) < 1e-6
+    assert (full["大分類"] == "休日・イベント").any() and "promo" in set(full["大分類"])
+    assert "要因別の貢献割合" in (cfg.output_dir / "report.html").read_text(encoding="utf-8")
+    # 再推定なしのコマンド（期間を変えて）
+    assert main(["shares", "--config", str(path), "--period", f"{mid:%Y-%m}"]) == 0
+    fs2 = pd.read_csv(cfg.output_dir / "factor_shares.csv")
+    assert fs2["期間"].nunique() == 2 and (cfg.output_dir / "factor_shares.html").exists()
+    # 期間の書き方とエラー
+    assert parse_share_periods("2025-09~2025-11")[0] == (pd.Timestamp("2025-09-01"), pd.Timestamp("2025-11-30"))
+    assert len(parse_share_periods("2025-09~2025-11, 2025-12")) == 2
+    with pytest.raises(ValueError):
+        factor_shares(dec, parse_share_periods("1990-01~1990-02"))

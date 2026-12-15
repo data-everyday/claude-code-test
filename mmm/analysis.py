@@ -942,3 +942,116 @@ def estimated_params(md: ModelData, mmm: BayesianMMM, fit: FitResult) -> pd.Data
                       "C 字" if np.median(S) < 0.95 else "ほぼ C 字（S ≈ 1）"),
         })
     return pd.DataFrame(rows)
+
+
+# ----------------------------------------------------------------------
+# 要因別の貢献割合（大分類）
+# ----------------------------------------------------------------------
+_DEC_FIXED = {"date", "actual", "predicted", "baseline", "base_excl_external"}
+
+
+def parse_share_periods(text) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """集計期間の指定を解釈する。区切りは , ; / のいずれか。
+
+    例: "2025-09~2025-11"（月単位。2025-09-01〜2025-11-30）、"2025-09-01~2025-11-30"、"2025-10"（その月だけ）
+    """
+    if text is None:
+        return []
+    items = text if isinstance(text, (list, tuple)) else str(text).replace(";", ",").replace("/", ",").split(",")
+    out = []
+    for it in items:
+        it = str(it).strip().replace("〜", "~").replace("～", "~")
+        if not it:
+            continue
+        a, b = (it.split("~", 1) + [None])[:2] if "~" in it else (it, it)
+        a, b = a.strip(), b.strip()
+
+        def _d(s, end):
+            if len(s) <= 7:  # YYYY-MM
+                p = pd.Period(s, freq="M")
+                return (p.end_time.normalize() if end else p.start_time)
+            return pd.Timestamp(s)
+        try:
+            s, e = _d(a, False), _d(b, True)
+        except Exception as ex:
+            raise ValueError(f"集計期間は「2025-09~2025-11」や「2025-09-01~2025-11-30」の形で指定してください（入力: {it}）") from ex
+        if e < s:
+            raise ValueError(f"集計期間の終了が開始より前です: {it}")
+        out.append((s, e))
+    return out
+
+
+def _ext_label(col: str) -> tuple[str, bool]:
+    """ext: 列 → (表示名, 組み込みの休日イベントか)"""
+    from .events import BUILTIN_EVENTS, EVENT_PREFIX
+    v = col[len("ext:"):]
+    if v.startswith(EVENT_PREFIX):
+        name = v[len(EVENT_PREFIX):]
+        if name in BUILTIN_EVENTS:
+            return BUILTIN_EVENTS[name]["label"], True
+        return name, False
+    return v, False
+
+
+def factor_shares(dec: pd.DataFrame, periods=None, labels: dict | None = None) -> pd.DataFrame:
+    """貢献度分解（decomposition.csv と同じ形）から、要因別の貢献割合を期間ごとに集計する。
+
+    割合 = その期間の各要因の貢献の合計 ÷ その期間の KPI 実績の合計（事後平均ベース）。
+      広告                 : 各チャネルの貢献の合計（レポート冒頭の広告貢献シェアと同じ計算）
+      休日・イベント       : 組み込みイベント（年末年始・GW・お盆・SW）の貢献（該当なしの週との差）
+      その他の変数         : 任意のイベント（新車期間など）・コントロール変数をそれぞれ 1 行
+      ベースライン・季節性 : 切片・トレンド・季節性（広告と上記の変数を除いた残り）
+      実績と予測の差       : 実績 − モデルの予測（残差）
+    合計は 100%。periods = [(開始, 終了), ...]（週の日付がこの範囲に入る週）。先頭に全期間を必ず含める。
+    """
+    labels = labels or {}
+    d = dec.copy()
+    d["date"] = pd.to_datetime(d["date"])
+    ext = [c for c in d.columns if str(c).startswith("ext:")]
+    chans = [c for c in d.columns if c not in _DEC_FIXED and c not in ext]
+    base_col = "base_excl_external" if "base_excl_external" in d.columns else "baseline"
+    if base_col == "baseline" and ext:  # 念のため: 外部要因を除いたベースラインを作る
+        d["base_excl_external"] = d["baseline"] - d[ext].sum(axis=1)
+        base_col = "base_excl_external"
+    builtin = [c for c in ext if _ext_label(c)[1]]
+    others = [c for c in ext if not _ext_label(c)[1]]
+    ev_names = "・".join(_ext_label(c)[0] for c in builtin)
+
+    spans = [(d["date"].min(), d["date"].max(), "全期間")] + [(s, e, None) for s, e in (periods or [])]
+    rows = []
+    for s, e, name in spans:
+        w = d[(d["date"] >= s) & (d["date"] <= e)]
+        if not len(w):
+            raise ValueError(f"集計期間 {s:%Y-%m-%d}〜{e:%Y-%m-%d} に該当する週がデータにありません"
+                             f"（データ: {d['date'].min():%Y-%m-%d}〜{d['date'].max():%Y-%m-%d}）")
+        tot = float(w["actual"].sum())
+        pname = (name + "：" if name else "") + f"{w['date'].min():%Y-%m-%d}〜{w['date'].max():%Y-%m-%d}（{len(w)}週）"
+
+        def add(group, factor, val, level):
+            rows.append({"期間": pname, "週数": len(w), "大分類": group, "要因": factor, "階層": level,
+                         "貢献": float(val), "割合": float(val) / tot if tot else np.nan, "KPI実績の合計": tot})
+        ad = w[chans].sum().sum()
+        add("広告", f"広告（{len(chans)} 媒体の合計）", ad, 0)
+        for c in chans:
+            add("広告", str(c), w[c].sum(), 1)
+        if builtin:
+            add("休日・イベント", f"休日・イベント（{ev_names}）", w[builtin].sum().sum(), 0)
+            for c in builtin:
+                add("休日・イベント", _ext_label(c)[0], w[c].sum(), 1)
+        for c in others:
+            lab = labels.get(_ext_label(c)[0], _ext_label(c)[0])
+            add(lab, lab, w[c].sum(), 0)
+        add("ベースライン・季節性", "ベースライン・季節性（トレンド含む）", w[base_col].sum(), 0)
+        add("実績と予測の差", "実績と予測の差（残差）", (w["actual"] - w["predicted"]).sum(), 0)
+        add("合計", "合計", tot, 0)
+    return pd.DataFrame(rows)
+
+
+def factor_shares_wide(fs: pd.DataFrame) -> pd.DataFrame:
+    """factor_shares の結果を「要因 × 期間」の表にする（割合）。内訳の行は先頭に「└」を付ける。"""
+    order = list(dict.fromkeys(zip(fs["要因"], fs["階層"])))
+    out = pd.DataFrame({"要因": [("　└ " if lv else "") + f for f, lv in order]})
+    for p in dict.fromkeys(fs["期間"]):
+        sub = fs[fs["期間"] == p].set_index(["要因", "階層"])["割合"]
+        out[p] = [sub.get(k, np.nan) for k in order]
+    return out
