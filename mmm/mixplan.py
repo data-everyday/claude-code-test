@@ -405,7 +405,7 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     tv_mode="plan": TV はプランの週次 GRP で固定（tv_series）し、TV 以外だけを上のように扱う。
     cpu: {媒体: 1 単位あたりの費用}（TV の 1 GRP あたりの円など。省略時は推定データの実績）。
     週額の上限 = 過去の最大の週次出稿量 × cap（caps で媒体ごとに金額で指定も可）。
-    毎週の最低出稿量: use_mroi_floor なら限界 ROI 最大の点（mroi_floors）。floors={媒体: 量（モデルの入力の単位）}
+    毎週の最低出稿量: use_mroi_floor なら TV 以外の媒体は限界 ROI 最大の点（mroi_floors）。floors={媒体: 量（モデルの入力の単位）}
     で媒体ごとに上書き。最適化で減額しても、全週でこの水準以上は出稿する（TV は tv_min とのどちらか大きい方）。"""
     if ad_target is None and not (ad_share is not None and 0 < ad_share <= 1):
         raise ValueError(f"広告比率は 0〜1 で指定してください（入力: {ad_share}）")
@@ -469,6 +469,8 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     masks = [parse_months((flight_ch or {})[c], weeks) if c in (flight_ch or {}) else base_on for c in opt_ch]
     n_on = np.array([int(m.sum()) for m in masks], dtype=float)
     fl = mroi_floors(md, zones, opt_ch) if use_mroi_floor else {c: (0.0, "なし") for c in opt_ch}
+    if tv_channel in fl and use_mroi_floor:  # 限界 ROI の下限はデジタルだけ（TV の下限は tv_min・キャンペーンの最低 GRP）
+        fl[tv_channel] = (0.0, "なし")
     for c, v in (floors or {}).items():
         if c in fl:
             fl[c] = (float(v), "指定")

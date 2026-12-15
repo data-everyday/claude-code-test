@@ -1444,8 +1444,8 @@ def test_budget_two_patterns(tmp_path):
     A, B = r0["patterns"]
     fl = {c: v["量"] for c, v in r0["floors"].items()}
     zz = z.set_index("channel")
-    for c in ["tv", "search", "social"]:  # 毎週の最低 = 限界 ROI 最大の点（S 字の変曲点。C 字は 0）
-        exp = zz.loc[c, "inflection"] if zz.loc[c, "s_shape"] else 0.0
+    for c in ["tv", "search", "social"]:  # 毎週の最低 = 限界 ROI 最大の点（S 字の変曲点。C 字は 0。TV は対象外）
+        exp = zz.loc[c, "inflection"] if zz.loc[c, "s_shape"] and c != "tv" else 0.0
         assert fl[c] == pytest.approx(exp)
     for P in (A, B):
         t = P["table"].set_index("媒体")
