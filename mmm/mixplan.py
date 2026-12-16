@@ -568,3 +568,100 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
             "floors": {c: {"量": fl[c][0], "金額": float(lb[k]), "根拠": fl[c][1]} for k, c in enumerate(opt_ch)},
             "patterns": [pa, pb], "feasible": bool(ok), "warnings": warns,
             "max_achievable": achieved(ub) if len(idx) else achieved(np.zeros(0)), "n_train": int(len(md.y))}
+
+
+def parse_tv_split(text) -> list[float]:
+    """TV と デジタルの来場の分担の指定 → TV の割合のリスト。
+
+    例: "2:8~8:2"（1 刻み = 2:8, 3:7, …, 8:2）、"2:8, 5:5, 8:2"、"0.2~0.8"、"20%, 50%"
+    """
+    if text is None or not str(text).strip():
+        return []
+    s = str(text).replace("〜", "~").replace("～", "~").replace("：", ":").replace(" ", "")
+
+    def one(x):
+        if ":" in x:
+            a, b = (float(v) for v in x.split(":"))
+            if a < 0 or b < 0 or a + b <= 0:
+                raise ValueError
+            return a / (a + b)
+        v = float(x.rstrip("%"))
+        return v / 100 if x.endswith("%") or v > 1 else v
+    try:
+        if "~" in s:
+            a, b = (one(x) for x in s.split("~", 1))
+            out = [float(v) for v in np.round(np.arange(min(a, b), max(a, b) + 1e-9, 0.1), 6)]
+        else:
+            out = [one(x) for x in s.split(",") if x]
+    except (ValueError, ZeroDivisionError) as e:
+        raise ValueError(f"TV とデジタルの比率は「2:8~8:2」「2:8, 5:5」「0.2~0.8」の形で指定してください（入力: {text}）") from e
+    if any(not 0 <= v <= 1 for v in out):
+        raise ValueError(f"TV の割合は 0〜1 の範囲で指定してください（入力: {text}）")
+    return out
+
+
+def plan_split(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: pd.DataFrame, *, tv_shares: list[float],
+               tv_channel: str, channels: list[str], period: tuple[str, str], total_target: float | None,
+               ad_share: float | None, ad_target: float | None = None, flight_ch: dict | None = None,
+               fixed_total: dict | None = None, tv_min: float = 0.0, tv_campaign_min: float = 0.0,
+               name: str = "", **kw) -> dict:
+    """広告で取る来場を TV とデジタルで決まった割合ずつ取るときの、それぞれの最小の予算（TV:デジタル の比率ごと）。
+
+    TV で取る来場 = 目標 × TV の割合 を、TV だけで取る最小の予算（キャンペーンの最低 GRP など TV の条件はそのまま）、
+    デジタルで取る来場 = 目標 × (1 − TV の割合) を、デジタル媒体だけで取る最小の予算と配分（plan_two_patterns の B）。
+    それぞれ上限（過去の最大の週額 × cap）まで出しても届かない場合は「未達」とし、上限まで出したときの値を返す。
+    """
+    if not tv_channel or tv_channel not in md.channel_names:
+        raise ValueError(f"TV のチャネル {tv_channel} がモデルにありません（媒体: {md.channel_names}）")
+    if fixed_total:
+        raise ValueError(f"{name}: TV とデジタルの比率を変えて試算するときは、TV の総 GRP は指定できません（TV の量は比率から決まります）")
+    if ad_target is None:
+        if total_target is None or ad_share is None or not np.isfinite(ad_share):
+            raise ValueError(f"{name}: 広告で取る目標がありません")
+        ad_target = float(total_target) * float(ad_share)
+    fch = dict(flight_ch or {})
+    tv_fch = {tv_channel: fch.pop(tv_channel)} if tv_channel in fch else {}
+    digital = [c for c in channels if c != tv_channel]
+    common = dict(period=period, total_target=total_target, ad_share=ad_share, **kw)
+    rows, allocs = [], []
+    lim_tv = lim_dg = None
+    for r in tv_shares:
+        t_tv, t_dg = ad_target * r, ad_target * (1 - r)
+        tv = plan_two_patterns(md, mmm, posterior, zones, channels=[], tv_channel=tv_channel, tv_mode="constant",
+                               flight_ch=tv_fch, ad_target=t_tv, tv_min=tv_min, tv_campaign_min=tv_campaign_min,
+                               name=name, **common) if t_tv > 0 else None
+        dg = plan_two_patterns(md, mmm, posterior, zones, channels=digital, tv_channel=None, flight_ch=fch,
+                               ad_target=t_dg, name=name, **common) if t_dg > 0 and digital else None
+        bt = tv["patterns"][1] if tv else None
+        bd = dg["patterns"][1] if dg else None
+        if tv is not None:
+            lim_tv = tv["max_achievable"]
+        if dg is not None:
+            lim_dg = dg["max_achievable"]
+        tv_row = bt["table"].iloc[0] if bt is not None else None
+        b_tv = bt["budget"] if bt else 0.0
+        b_dg = bd["budget"] if bd else 0.0
+        v_tv = bt["ad_visits"] if bt else 0.0
+        v_dg = bd["ad_visits"] if bd else 0.0
+        ok_tv = bt["feasible"] if bt else True
+        ok_dg = bd["feasible"] if bd else True
+        label = f"{r * 10:g}:{(1 - r) * 10:g}"
+        rows.append({"車種": name, "TV:デジタル": label, "TVの割合": r, "広告で取る目標": ad_target,
+                     "TVで取る来場": t_tv, "TVの予算": b_tv,
+                     "TVの総GRP": float(tv_row["期間の出稿量"]) if tv_row is not None else 0.0,
+                     "TVの出稿週数": int(tv_row["出稿週数"]) if tv_row is not None else 0,
+                     "TVの見込み来場": v_tv, "TVの達成": ok_tv,
+                     "デジタルで取る来場": t_dg, "デジタルの予算": b_dg, "デジタルの見込み来場": v_dg, "デジタルの達成": ok_dg,
+                     "合計の予算": b_tv + b_dg, "合計の見込み来場": v_tv + v_dg,
+                     "1来場あたりの費用": (b_tv + b_dg) / (v_tv + v_dg) if v_tv + v_dg > 0 else np.nan,
+                     "達成": ok_tv and ok_dg})
+        for p in (bt, bd):
+            if p is not None:
+                t = p["table"].copy()
+                t.insert(0, "TV:デジタル", label)
+                t.insert(0, "車種", name)
+                allocs.append(t)
+    return {"name": name, "ad_target": ad_target, "rows": pd.DataFrame(rows),
+            "allocation": pd.concat(allocs, ignore_index=True) if allocs else pd.DataFrame(),
+            "tv_max": lim_tv, "digital_max": lim_dg, "period": period, "cap": kw.get("cap", 1.5),
+            "probability": kw.get("probability", 0.5)}

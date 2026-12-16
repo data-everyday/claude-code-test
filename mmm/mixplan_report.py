@@ -231,3 +231,75 @@ TV の金額は GRP × 1 GRP あたりの費用（指定がなければ推定デ
 </main></body></html>"""
     with open(path, "w", encoding="utf-8") as f:
         f.write(page)
+
+
+def fig_split(results: list[dict]) -> str:
+    """車種ごとに、TV:デジタル の比率別の予算（TV とデジタルの積み上げ）。届かない比率は斜線。"""
+    n = len(results)
+    fig, axes = plt.subplots(1, n, figsize=(4.2 * n + 0.6, 3.6), squeeze=False)
+    for ax, r in zip(axes[0], results):
+        t = r["rows"]
+        x = np.arange(len(t))
+        tv, dg = t["TVの予算"].to_numpy() / 1e8, t["デジタルの予算"].to_numpy() / 1e8
+        for k in range(len(t)):
+            ax.bar(x[k], tv[k], color=PALETTE[0], hatch=None if t["TVの達成"].iloc[k] else "//", edgecolor="white")
+            ax.bar(x[k], dg[k], bottom=tv[k], color=PALETTE[1], hatch=None if t["デジタルの達成"].iloc[k] else "//",
+                   edgecolor="white")
+            ax.text(x[k], tv[k] + dg[k], f"{tv[k] + dg[k]:,.1f}", ha="center", va="bottom", fontsize=8)
+        ax.set_xticks(x, t["TV:デジタル"])
+        ax.set_title(r["name"], fontsize=10)
+        ax.set_xlabel("TV : digital (share of visits)", fontsize=8)
+        ax.set_ylabel("budget (100M JPY)", fontsize=8)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.set_ylim(0, max(float((tv + dg).max()) * 1.18, 1e-9))
+    from matplotlib.patches import Patch
+    fig.legend(handles=[Patch(color=PALETTE[0], label="TV"), Patch(color=PALETTE[1], label="digital"),
+                        Patch(facecolor="#bbbbbb", hatch="//", edgecolor="white", label="not reachable within cap")],
+               loc="lower center", ncol=3, frameon=False, fontsize=8)
+    fig.tight_layout(rect=(0, 0.08, 1, 1))
+    return _img(fig)
+
+
+def build_split_report(path, *, cfg, results: list[dict], model_label: str = "") -> None:
+    """TV とデジタルの来場の分担を変えたときに必要な予算の比較。"""
+    U = html.escape(cfg.kpi_unit)
+    u = f"（{U}）" if U else ""
+    blocks = []
+    for r in results:
+        t = r["rows"]
+        v = pd.DataFrame({
+            "TV:デジタル": t["TV:デジタル"],
+            f"TVで取る来場{u}": [f"{x:,.0f}" for x in t["TVで取る来場"]],
+            "TVの予算": [jp_num(x) for x in t["TVの予算"]],
+            "TVの総GRP": [f"{x:,.0f}" for x in t["TVの総GRP"]],
+            f"TVの見込み{u}": [f"{x:,.0f}" + ("" if ok else " ⚠未達") for x, ok in zip(t["TVの見込み来場"], t["TVの達成"])],
+            f"デジタルで取る来場{u}": [f"{x:,.0f}" for x in t["デジタルで取る来場"]],
+            "デジタルの予算": [jp_num(x) for x in t["デジタルの予算"]],
+            f"デジタルの見込み{u}": [f"{x:,.0f}" + ("" if ok else " ⚠未達")
+                                    for x, ok in zip(t["デジタルの見込み来場"], t["デジタルの達成"])],
+            "合計の予算": [jp_num(x) for x in t["合計の予算"]],
+            "1来場あたりの費用": [jp_num(x) for x in t["1来場あたりの費用"]],
+        })
+        lim = (f'上限（過去の最大の週額 × {r["cap"]:g}）まで出したときに取れる来場の目安：'
+               f'TV だけで {r["tv_max"]:,.0f}{U}、デジタルだけで {r["digital_max"]:,.0f}{U}。'
+               if r["tv_max"] is not None and r["digital_max"] is not None else "")
+        blocks.append(f'<h3>{html.escape(r["name"])}（広告で取る目標 {r["ad_target"]:,.0f}{U}）</h3>'
+                      f'<p class="muted">{lim}</p><div class="scroll">{_table(v)}</div>')
+    model = f"{html.escape(model_label)} の" if model_label else ""
+    page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TV / digital split</title><style>{CSS}</style></head><body><main>
+<h1>TV とデジタルの分担を変えたときの必要予算</h1>
+<p class="muted">生成日時 {datetime.now():%Y-%m-%d %H:%M}。広告で取る目標を「TV で取る分」と「デジタルで取る分」に決まった比率で分け、
+それぞれを最小の予算で取る場合の金額です（TV は TV だけ、デジタルはデジタル媒体の最適な配分で計算）。
+出稿月・TV のキャンペーンの最低 GRP・週額の上限など、条件は通常の試算と同じです。
+見込みの来場は推定の中央値（達成確率 {results[0]["probability"] if results else 0.5:.0%}）。
+<b>⚠未達</b> = 上限まで出しても、その比率の来場に届かない（表の予算は上限まで出した場合）。
+媒体の効き方は{model}モデルの推定値を全車種に当てはめています。</p>
+{fig_split(results)}
+{''.join(blocks)}
+<p class="muted">デジタルの媒体別の配分は budget_split_allocation.csv にあります。TV のキャンペーンの最低 GRP がある場合、
+TV の割合が小さい比率では最低 GRP だけで目標以上の来場になることがあります（そのときは見込みの来場が目標を上回ります）。</p>
+</main></body></html>"""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)

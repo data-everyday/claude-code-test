@@ -92,6 +92,9 @@ def main(argv=None) -> int:
     p_mx.add_argument("--cpu", help="1 単位あたりの費用の上書き（例: tv=800000。目標の表の「TV単価」列が TV に優先）")
     p_mx.add_argument("--c-point", choices=["third", "zero"], default="third",
                       help="C 字の媒体の「ROI 最大の水準」: third = 最大効果の 1/3 に達する点 / zero = 0")
+    p_mx.add_argument("--tv-split", default="",
+                      help="広告で取る来場を TV とデジタルで分担する比率を変えて、それぞれに必要な予算を出す（--patterns のとき。"
+                           "例: 2:8~8:2 = 2:8, 3:7, …, 8:2）")
     p_mx.add_argument("--model-label", default="", help="推定に使った車種名（留意事項に表示。例: CX-5）")
     p_mx.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
     p_mx.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
@@ -477,14 +480,15 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
     import pandas as pd
 
     from .analysis import efficiency_zones
-    from .mixplan import plan_two_patterns
-    from .mixplan_report import build_two_report
+    from .mixplan import parse_tv_split, plan_split, plan_two_patterns
+    from .mixplan_report import build_split_report, build_two_report
     from .plan_effects import load_plan_file
 
     zones = efficiency_zones(md, mmm, SimpleNamespace(posterior=posterior))
     cpu0 = _parse_cpu(args.cpu)
-    results = []
+    results, split_results = [], []
     try:
+        splits = parse_tv_split(args.tv_split)
         for _, r in tg.iterrows():
             name = str(r["車種"]).strip()
             manual = "広告で取る目標" in tg.columns and pd.notna(r.get("広告で取る目標"))
@@ -519,16 +523,25 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
                     raise ValueError("--tv-mode plan には --tv-plan（TV の週次 GRP プラン）が必要です")
                 tv_col = str(r["TV列"]).strip() if "TV列" in tg.columns and pd.notna(r.get("TV列")) else name
                 series = load_plan_file(args.tv_plan, tv_col, args.date_col)
-            res = plan_two_patterns(md, mmm, posterior, zones, period=(str(r["開始"]), str(r["終了"])),
-                                    total_target=float(r["全体目標"]) if pd.notna(r.get("全体目標")) else None,
-                                    ad_share=share, channels=chans,
-                                    tv_channel=args.tv_channel if args.tv_channel in md.channel_names else None,
-                                    tv_mode=args.tv_mode, tv_series=series, tv_min=tv_min, cpu=cpu, cap=args.cap,
-                                    probability=args.probability, c_point=args.c_point, name=name,
-                                    floors=_parse_floor(args.floor), use_mroi_floor=not args.no_mroi_floor,
-                                    flight=flight, flight_ch=fch, fixed_total=fixed_total or None,
-                                    tv_campaign_min=camp_min,
-                                    ad_target=float(r["広告で取る目標"]) if manual else None)
+            kw = dict(period=(str(r["開始"]), str(r["終了"])),
+                      total_target=float(r["全体目標"]) if pd.notna(r.get("全体目標")) else None,
+                      ad_share=share, channels=chans,
+                      tv_channel=args.tv_channel if args.tv_channel in md.channel_names else None,
+                      tv_min=tv_min, cpu=cpu, cap=args.cap, probability=args.probability, c_point=args.c_point,
+                      name=name, floors=_parse_floor(args.floor), use_mroi_floor=not args.no_mroi_floor,
+                      flight=flight, flight_ch=fch, fixed_total=fixed_total or None, tv_campaign_min=camp_min,
+                      ad_target=float(r["広告で取る目標"]) if manual else None)
+            if splits:
+                if args.tv_mode == "plan":
+                    raise ValueError("TV とデジタルの比率を変える試算は、TV を「毎週一定（最適化）」にして実行してください")
+                sp = plan_split(md, mmm, posterior, zones, tv_shares=splits, **kw)
+                split_results.append(sp)
+                for _, x in sp["rows"].iterrows():
+                    print(f"[{name}] TV:デジタル {x['TV:デジタル']}: TV {x['TVの予算']:,.0f}（{x['TVの総GRP']:,.0f}GRP）"
+                          f" + デジタル {x['デジタルの予算']:,.0f} = {x['合計の予算']:,.0f}"
+                          + ("" if x["達成"] else "（⚠ 上限まで出しても届かない）"))
+                continue
+            res = plan_two_patterns(md, mmm, posterior, zones, tv_mode=args.tv_mode, tv_series=series, **kw)
             res["ad_share_source"] = share_src
             results.append(res)
             for w_ in res.get("warnings", []):
@@ -541,6 +554,15 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
         print(f"❌ {e}")
         return 1
     out = cfg.output_dir
+    if split_results:
+        pd.concat([x["rows"] for x in split_results], ignore_index=True).to_csv(
+            out / "budget_split_summary.csv", index=False, encoding="utf-8-sig")
+        pd.concat([x["allocation"] for x in split_results], ignore_index=True).to_csv(
+            out / "budget_split_allocation.csv", index=False, encoding="utf-8-sig")
+        build_split_report(out / "budget_split.html", cfg=cfg, results=split_results, model_label=args.model_label)
+        print(f"出力: {out / 'budget_split_summary.csv'}、{out / 'budget_split_allocation.csv'}\n"
+              f"レポート: {out / 'budget_split.html'}")
+        return 0
     rows, summ = [], []
     for r in results:
         for p in r["patterns"]:

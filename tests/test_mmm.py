@@ -1620,3 +1620,56 @@ def test_factor_shares(tmp_path):
     assert len(parse_share_periods("2025-09~2025-11, 2025-12")) == 2
     with pytest.raises(ValueError):
         factor_shares(dec, parse_share_periods("1990-01~1990-02"))
+
+
+def test_budget_tv_digital_split(tmp_path):
+    """TV とデジタルの来場の分担を変えたときの必要予算: 各比率で TV だけ・デジタルだけの最小予算を出す。"""
+    from types import SimpleNamespace
+
+    from mmm.__main__ import main
+    from mmm.analysis import efficiency_zones
+    from mmm.mixplan import parse_tv_split, plan_split, plan_two_patterns
+    from mmm.pipeline import run
+    from mmm.scenario import load_posterior
+
+    assert parse_tv_split("2:8~8:2") == pytest.approx([0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8])
+    assert parse_tv_split("2:8, 5:5") == pytest.approx([0.2, 0.5]) and parse_tv_split("") == []
+    with pytest.raises(ValueError):
+        parse_tv_split("abc")
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    md = build_model_data(validate_dataframe(pd.read_csv(tmp_path / "d.csv"), cfg), cfg)
+    mmm = BayesianMMM(cfg, md)
+    post = load_posterior(cfg.output_dir / "posterior.nc")
+    z = efficiency_zones(md, mmm, SimpleNamespace(posterior=post))
+    per = ("2030-01-07", "2030-06-24")
+    base = plan_two_patterns(md, mmm, post, z, period=per, total_target=1.0, ad_share=0.2,
+                             channels=["search", "social"], tv_channel="tv", n_draws=120)
+    tgt = base["patterns"][0]["ad_visits"]  # 届く大きさの目標
+    sp = plan_split(md, mmm, post, z, tv_shares=[0.2, 0.5, 0.8], tv_channel="tv", channels=["search", "social"],
+                    period=per, total_target=None, ad_share=None, ad_target=tgt, n_draws=120, use_mroi_floor=False)
+    t = sp["rows"]
+    assert list(t["TV:デジタル"]) == ["2:8", "5:5", "8:2"]
+    assert t["TVで取る来場"].to_numpy() == pytest.approx(tgt * np.array([0.2, 0.5, 0.8]))
+    assert (t["合計の予算"] == t["TVの予算"] + t["デジタルの予算"]).all()
+    for _, x in t[t["達成"]].iterrows():  # 届く比率は、それぞれの分担を満たす
+        assert x["TVの見込み来場"] >= x["TVで取る来場"] * 0.99 and x["デジタルの見込み来場"] >= x["デジタルで取る来場"] * 0.99
+    assert t["TVの予算"].is_monotonic_increasing and t["デジタルの予算"].is_monotonic_decreasing
+    al = sp["allocation"]
+    assert set(al["媒体"]) == {"tv", "search", "social"}
+    # CLI（目標の表の TV出稿月・最低 GRP はそのまま TV に効く）
+    pd.DataFrame({"車種": ["X"], "開始": [per[0]], "終了": [per[1]], "広告で取る目標": [round(tgt)],
+                  "TV出稿月": ["1~2"], "TV単価": ["12"]}).to_csv(tmp_path / "tg.csv", index=False)
+    assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg.csv"), "--patterns",
+                 "--channels", "search,social", "--tv-split", "2:8~8:2", "--no-mroi-floor"]) == 0
+    sm = pd.read_csv(cfg.output_dir / "budget_split_summary.csv")
+    assert len(sm) == 7 and (cfg.output_dir / "budget_split.html").exists()
+    al = pd.read_csv(cfg.output_dir / "budget_split_allocation.csv")
+    tvw = al[al["媒体"] == "tv"]["出稿週数"].unique()
+    assert len(tvw) == 1 and tvw[0] < 12  # TV は 1〜2 月だけ
+    # TV の総 GRP の固定とは併用しない
+    pd.DataFrame({"車種": ["X"], "開始": [per[0]], "終了": [per[1]], "広告で取る目標": [100],
+                  "TV総GRP": [500]}).to_csv(tmp_path / "tg2.csv", index=False)
+    assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg2.csv"), "--patterns",
+                 "--channels", "search,social", "--tv-split", "5:5"]) == 1
