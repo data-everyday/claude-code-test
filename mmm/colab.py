@@ -256,7 +256,7 @@ def build_forecast_plan(*, weeks: int, grp_channel: str = "", grp_column: str = 
 
 
 # Colab ノートブックの版（ノートブック側の版がこれより古いと ① で注意を出す）
-NOTEBOOK_VERSIONS = {"cx5": "2026-12-16a"}
+NOTEBOOK_VERSIONS = {"cx5": "2026-12-17a"}
 
 
 def check_notebook_version(kind: str, version: str) -> str | None:
@@ -430,3 +430,54 @@ def build_optimization(*, method: str = "総予算を固定して配分し直す
     if cb:
         out["channel_bounds"] = cb
     return out
+
+
+def parse_share(text) -> float | None:
+    """広告比率の文字列 → 割合。'20.2%' '20.2' '0.202' → 0.202。空欄 → None（推定結果の値を使う）。"""
+    t = str(text if text is not None else "").strip().replace("％", "%")
+    if not t or t.lower() == "auto":
+        return None
+    try:
+        v = float(t.rstrip("%"))
+    except ValueError as e:
+        raise ValueError(f"広告比率として読めません: {text}（例: 20.2%、0.202）") from e
+    if t.endswith("%") or v > 1:
+        v /= 100
+    if not 0 < v <= 1:
+        raise ValueError(f"広告比率は 0〜100% で入れてください: {text}")
+    return v
+
+
+def period_by_months(start: str, months: int, end: str = "") -> tuple[str, str, int]:
+    """開始日 + 月数 → (開始, 終了, 週数)。週は開始日から 7 日ごと。
+    週数 = 月数 × 52 ÷ 12 を四捨五入（1 か月 = 4 週、3 か月 = 13 週、6 か月 = 26 週、12 か月 = 52 週）。
+    終了 = 最後の週の末日（例: 2027-04-05 + 3 か月 → 2027-07-04、13 週）。end を入れたらそちらを優先。"""
+    a = pd.Timestamp(str(start).strip())
+    if str(end or "").strip():
+        b = pd.Timestamp(str(end).strip())
+    else:
+        if int(months) < 1:
+            raise ValueError(f"期間の月数は 1 以上で入れてください: {months}")
+        b = a + pd.Timedelta(days=7 * int(round(int(months) * 52 / 12)) - 1)
+    n = len(pd.date_range(a, b, freq="7D"))
+    if n < 1:
+        raise ValueError(f"期間が空です: {a.date()} ~ {b.date()}")
+    return str(a.date()), str(b.date()), n
+
+
+def build_period_target(*, car: str, total_target, ad_share="", start: str, months: int = 3, end: str = "",
+                        tv_months: str = "", tv_grp="") -> pd.DataFrame:
+    """1 車種・月数指定の目標の表（mixplan --targets 用）。広告で取る目標 = 全体目標 × 広告比率。
+    広告比率が空欄なら列を作らず、推定結果の割合（auto）を使う。"""
+    a, b, n = period_by_months(start, months, end)
+    if not str(car or "").strip():
+        raise ValueError("車種名を入れてください（例: J00A）")
+    row = {"車種": str(car).strip(), "開始": a, "終了": b, "全体目標": parse_amount(total_target)}
+    s = parse_share(ad_share)
+    if s is not None:
+        row["広告比率"] = s
+    if str(tv_months or "").strip():
+        row["TV出稿月"] = str(tv_months).strip()
+    if str(tv_grp or "").strip():
+        row["TV総GRP"] = parse_amount(tv_grp)
+    return pd.DataFrame([row])

@@ -1673,3 +1673,22 @@ def test_budget_tv_digital_split(tmp_path):
                   "TV総GRP": [500]}).to_csv(tmp_path / "tg2.csv", index=False)
     assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg2.csv"), "--patterns",
                  "--channels", "search,social", "--tv-split", "5:5"]) == 1
+
+
+def test_period_by_months_target():
+    from mmm.colab import build_period_target, parse_share, period_by_months
+
+    assert period_by_months("2027-04-05", 3) == ("2027-04-05", "2027-07-04", 13)
+    assert period_by_months("2027-04-05", 12)[2] == 52
+    assert period_by_months("2027-04-05", 3, end="2027-05-02")[2] == 4
+    assert parse_share("20.2%") == pytest.approx(0.202)
+    assert parse_share("0.202") == pytest.approx(0.202)
+    assert parse_share("20.2") == pytest.approx(0.202)
+    assert parse_share("") is None
+    t = build_period_target(car="J00A", total_target="26,624", ad_share="20.2%", start="2027-04-05", months=3)
+    r = t.iloc[0]
+    assert (r["車種"], r["開始"], r["終了"]) == ("J00A", "2027-04-05", "2027-07-04")
+    assert r["全体目標"] * r["広告比率"] == pytest.approx(5378.048)
+    assert "広告比率" not in build_period_target(car="J00A", total_target=100, start="2027-04-05").columns
+    with pytest.raises(ValueError):
+        period_by_months("2027-04-05", 0)
