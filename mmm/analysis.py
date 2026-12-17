@@ -1055,3 +1055,33 @@ def factor_shares_wide(fs: pd.DataFrame) -> pd.DataFrame:
         sub = fs[fs["期間"] == p].set_index(["要因", "階層"])["割合"]
         out[p] = [sub.get(k, np.nan) for k in order]
     return out
+
+
+def decomposition_detail(dec: pd.DataFrame, base: pd.DataFrame, intercept: float,
+                         channels: list[str]) -> pd.DataFrame:
+    """貢献度分解のグラフの元データ（週次）。要因をすべて個別の列にし、足すと実績（グラフの実線）に一致する。
+
+    列: 日付, 実績, モデルの予測, 切片, トレンド, 季節性, 外部要因・イベント（変数ごと）, 広告（媒体ごと）, 誤差（実績 − 予測）, 合計（検算）。
+    切片には、外部要因の基準（0/1 の変数は 0、連続の変数は期間平均）との差の分（一定の値）も含む。
+    """
+    d = dec.copy()
+    ext = [c for c in d.columns if str(c).startswith("ext:")]
+    base_x = d["base_excl_external"] if "base_excl_external" in d.columns else d["baseline"] - d[ext].sum(axis=1)
+    b = base.set_index(pd.to_datetime(base["date"])).reindex(pd.to_datetime(d["date"]))
+    season = b["seasonality"].to_numpy()
+    trend = b["trend_level"].to_numpy() - float(intercept)
+    out = pd.DataFrame({"日付": pd.to_datetime(d["date"]).dt.strftime("%Y-%m-%d"), "実績": d["actual"],
+                        "モデルの予測": d["predicted"]})
+    out["切片"] = base_x.to_numpy() - trend - season
+    out["トレンド"] = trend
+    out["季節性"] = season
+    for c in ext:
+        lab, builtin = _ext_label(c)
+        is_event = c[len("ext:"):].startswith("event_")
+        out[f"{'イベント' if is_event else '外部要因'}:{lab}"] = d[c].to_numpy()
+    for ch in channels:
+        out[f"広告:{ch}"] = d[ch].to_numpy()
+    out["誤差（実績−予測）"] = d["actual"] - d["predicted"]
+    parts = [c for c in out.columns if c not in ("日付", "実績", "モデルの予測")]
+    out["合計（検算）"] = out[parts].sum(axis=1)
+    return out

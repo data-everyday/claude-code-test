@@ -111,6 +111,8 @@ def run(cfg: Config) -> dict:
     summ.to_csv(out / "channel_summary.csv", index=False)
     dec.to_csv(out / "decomposition.csv", index=False)
     fshares.to_csv(out / "factor_shares.csv", index=False, encoding="utf-8-sig")
+    analysis.decomposition_detail(dec, base, float(fit.posterior["intercept"].mean() * md.y_scale),
+                                  md.channel_names).to_csv(out / "decomposition_detail.csv", index=False, encoding="utf-8-sig")
     pred.to_csv(out / "predictions.csv", index=False)
     metrics.to_csv(out / "fit_metrics.csv", index=False)
     curves.to_csv(out / "response_curves.csv", index=False)

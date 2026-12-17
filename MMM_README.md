@@ -386,6 +386,7 @@ TV の最低ライン：`--tv-campaign-min 1050` = 1 キャンペーン（TV の
 | `estimated_params.csv` | 推定された adstock（α・θ・半減期）とヒル関数（K・S）のパラメータ |
 | `channel_summary.csv` | チャネル別 総貢献・貢献シェア・ROI(区間)・限界ROI・adstock/Hill パラメータ |
 | `decomposition.csv` | 週次の貢献度分解（baseline = 外部要因を含むベースライン、base_excl_external = 外部要因を除くベースライン、ext:○○ = 外部要因の効果、各チャネル） |
+| `decomposition_detail.csv` | 貢献度分解のグラフの元データ（週次）。切片・トレンド・季節性・外部要因:○○・イベント:○○・広告:媒体・誤差（実績−予測）を個別の列にし、足すと「実績」に一致（「合計（検算）」列）。切片には外部要因の基準との差の分（一定）を含む |
 | `predictions.csv` / `fit_metrics.csv` | 予測値と精度指標 |
 | `holdout_metrics.csv` | ホールドアウト検証結果 |
 | `response_curves.csv` | 期間合計の応答曲線（支出 0〜2 倍） |

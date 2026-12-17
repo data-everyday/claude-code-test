@@ -1003,7 +1003,7 @@ def build_report(path, *, cfg, summ, dec, pred, metrics, curves, decay, diagnost
                        '広告チャネルに分解しています。外部要因のプラスの効果は上に積み上げ、マイナスの効果（斜線）はベースラインの'
                        '上端から下向きに描いています。外部要因の効果は、0/1 の変数（イベント・プロモなど）は「なかった場合」との差、'
                        '連続の変数（価格など）は「期間平均の水準だった場合」との差です（詳しくは「広告以外の要因の貢献」）。'
-                       '週ごとの値は decomposition.csv（ext: で始まる列）。</p>')
+                       '週ごとの値は decomposition.csv（ext: で始まる列）。グラフの元データ（切片・トレンド・季節性・外部要因・広告・誤差を個別の列にし、足すと実績の線に一致）は decomposition_detail.csv。</p>')
     ci_txt = (f"{IL}区間 {share_ci['lo']:.1%}〜{share_ci['hi']:.1%}" if share_ci else "")
     prior_txt = (f"／事前の想定 {prior_share['median']:.0%}" if prior_share else "")
     hero_html = (

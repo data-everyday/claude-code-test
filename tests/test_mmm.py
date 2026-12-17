@@ -1732,3 +1732,23 @@ def test_period_factor_breakdown(tmp_path):
     assert "目標期間の要因別の貢献" in (cfg.output_dir / "budget_patterns.html").read_text(encoding="utf-8")
     assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg.csv"), "--patterns",
                  "--channels", "search,social", "--controls", "nosuch=1"]) == 1
+
+
+def test_decomposition_detail(tmp_path):
+    """貢献度分解のグラフの元データ: 要因を個別の列で出し、足すと実績に一致。"""
+    from mmm.pipeline import run
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    d = pd.read_csv(cfg.output_dir / "decomposition_detail.csv")
+    dec = pd.read_csv(cfg.output_dir / "decomposition.csv")
+    assert len(d) == len(dec)
+    for c in ["切片", "トレンド", "季節性", "外部要因:price", "外部要因:promo", "広告:tv", "広告:search", "広告:social",
+              "誤差（実績−予測）"]:
+        assert c in d.columns, c
+    assert any(c.startswith("イベント:") for c in d.columns)
+    parts = [c for c in d.columns if c not in ("日付", "実績", "モデルの予測", "合計（検算）")]
+    np.testing.assert_allclose(d[parts].sum(axis=1), d["実績"], rtol=1e-9, atol=1e-6)
+    np.testing.assert_allclose(d[parts].drop(columns="誤差（実績−予測）").sum(axis=1), d["モデルの予測"], rtol=1e-9, atol=1e-6)
+    assert d["切片"].std() < 1e-6 * max(1.0, abs(d["切片"].mean()))  # 切片は一定
