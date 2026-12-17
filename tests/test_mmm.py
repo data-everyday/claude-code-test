@@ -1692,3 +1692,43 @@ def test_period_by_months_target():
     assert "広告比率" not in build_period_target(car="J00A", total_target=100, start="2027-04-05").columns
     with pytest.raises(ValueError):
         period_by_months("2027-04-05", 0)
+
+
+def test_period_factor_breakdown(tmp_path):
+    """目標期間の要因別の貢献: 推定期間の週に当てはめると、モデルの予測（広告以外）と一致する。CLI とレポートに出る。"""
+    from mmm.__main__ import main
+    from mmm.mixplan import period_base_parts
+    from mmm.pipeline import run
+    from mmm.scenario import load_posterior
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    run(cfg)
+    df = validate_dataframe(pd.read_csv(tmp_path / "d.csv"), cfg)
+    md = build_model_data(df, cfg)
+    post = load_posterior(cfg.output_dir / "posterior.nc")
+    dec = pd.read_csv(cfg.output_dir / "decomposition.csv")
+    raw = pd.read_csv(tmp_path / "d.csv")
+    for i in (5, 30, 60):
+        w = pd.DatetimeIndex([pd.Timestamp(dec["date"].iloc[i])])
+        base, info = period_base_parts(cfg, md, post, w, controls={"price": raw["price"].iloc[i], "promo": raw["promo"].iloc[i]},
+                                       n_draws=10_000)
+        expect = dec["predicted"].iloc[i] - dec[md.channel_names].iloc[i].sum()
+        assert base["貢献"].sum() == pytest.approx(expect, rel=1e-6)
+        assert set(base["大分類"]) >= {"ベースライン", "誤差", "外部要因"} and base.loc[base["要因"] == "誤差", "貢献"].iloc[0] == 0
+    per = ("2030-01-07", "2030-03-31")
+    pd.DataFrame({"車種": ["X"], "開始": [per[0]], "終了": [per[1]], "全体目標": [5000], "広告比率": [0.2]}).to_csv(
+        tmp_path / "tg.csv", index=False)
+    assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg.csv"), "--patterns",
+                 "--channels", "search,social", "--no-mroi-floor", "--controls", "promo=1", "--trend", "flat"]) == 0
+    f = pd.read_csv(cfg.output_dir / "budget_patterns_factors.csv")
+    assert set(f["パターン"].str[0]) == {"A", "B"}
+    for _, g in f.groupby("パターン"):
+        body = g[~g["大分類"].isin(["合計", "参考"])]
+        assert body["割合"].sum() == pytest.approx(1.0)
+        assert g.loc[g["大分類"] == "合計", "貢献"].iloc[0] == pytest.approx(body["貢献"].sum())
+        assert set(body[body["大分類"] == "広告"]["要因"]) == {"tv", "search", "social"}
+        assert {"切片", "トレンド", "季節性", "誤差", "promo", "price"} <= set(body["要因"])
+    assert "目標期間の要因別の貢献" in (cfg.output_dir / "budget_patterns.html").read_text(encoding="utf-8")
+    assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg.csv"), "--patterns",
+                 "--channels", "search,social", "--controls", "nosuch=1"]) == 1

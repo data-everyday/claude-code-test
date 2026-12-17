@@ -665,3 +665,115 @@ def plan_split(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: pd.DataF
             "allocation": pd.concat(allocs, ignore_index=True) if allocs else pd.DataFrame(),
             "tv_max": lim_tv, "digital_max": lim_dg, "period": period, "cap": kw.get("cap", 1.5),
             "probability": kw.get("probability", 0.5)}
+
+
+def period_base_parts(cfg, md: ModelData, posterior: dict, weeks: pd.DatetimeIndex, *, controls: dict | None = None,
+                      trend: str = "extend", n_draws: int = 400, seed: int = 0) -> tuple[pd.DataFrame, dict]:
+    """目標期間（weeks）の、広告以外の要因の期間合計（サンプルごと → 平均と区間）。
+
+    要因: 切片 / トレンド / 季節性 / 外部要因（イベントは日付から自動、それ以外のコントロール変数は controls の値、
+    未指定は推定データの最終週の値）/ 誤差（予測では平均 0。期間合計の幅だけを示す）。
+    外部要因は本体レポートと同じ基準（0/1 の変数は 0、連続の変数は推定期間の平均）との差。基準との差の分は切片に含める。
+    trend: "extend" = 推定期間の傾きのまま延長 / "flat" = 推定データの最終週の水準で横ばい。
+    戻り値: (要因ごとの表, {"controls": 使った値の表, "sigma_total": 誤差の期間合計の標準偏差})
+    """
+    from .analysis import interval_bounds
+    from .events import BUILTIN_EVENTS, EVENT_PREFIX, add_event_columns
+    from .transforms import fourier_features
+
+    weeks = pd.DatetimeIndex(weeks)
+    T, n = len(md.y), len(weeks)
+    D = len(posterior["sigma"])
+    rng = np.random.default_rng(seed)
+    sel = rng.choice(D, size=min(n_draws, D), replace=False)
+    p = {k: v[sel] for k, v in posterior.items() if np.ndim(v) and len(v) == D}
+    ys = md.y_scale
+    d0 = pd.Timestamp(md.dates.iloc[0])
+    t_idx = np.array([(w - d0).days / 7.0 for w in weeks])
+    t_norm = t_idx / max(T - 1, 1)
+    if trend == "flat":
+        t_norm = np.minimum(t_norm, 1.0)
+
+    rows = []
+
+    def add(group, name, draws, note=""):
+        lo_q, hi_q = interval_bounds()
+        rows.append({"大分類": group, "要因": name, "貢献": float(np.mean(draws)),
+                     "下限": float(np.quantile(draws, lo_q)), "上限": float(np.quantile(draws, hi_q)), "備考": note})
+
+    intercept = np.repeat(p["intercept"][:, None], n, axis=1)
+    tr = np.zeros((len(sel), n))
+    if "trend_coef" in p:
+        tr = tr + p["trend_coef"][:, None] * t_norm[None, :]
+    if "changepoint_delta" in p and len(md.changepoint_index):
+        s = md.changepoint_index / max(T - 1, 1)
+        tr = tr + p["changepoint_delta"] @ np.maximum(0.0, t_norm[:, None] - s[None, :]).T
+    fourier = fourier_features(t_idx, cfg.seasonality_period, cfg.seasonality_order)
+    season = (p["fourier_coef"] @ fourier.T) if "fourier_coef" in p and fourier.shape[1] else np.zeros((len(sel), n))
+
+    raw = pd.DataFrame({"date": weeks})
+    events = [e for e in cfg.events if EVENT_PREFIX + e["name"] in md.control_names]
+    if events:
+        raw, _ = add_event_columns(raw, "date", events, cfg.event_week_anchor, quiet=True)
+    controls = controls or {}
+    unknown = [k for k in controls if k not in md.control_names]
+    if unknown:
+        raise ValueError(f"外部要因の名前がモデルにありません: {unknown}。外部要因: {md.control_names}")
+    used, ext = [], []
+    for k, col in enumerate(md.control_names):
+        hist_raw = md.controls[:, k] * md.control_std[k] + md.control_mean[k]
+        binary = set(np.unique(np.round(hist_raw, 9)).tolist()) <= {0.0, 1.0}
+        ref = 0.0 if binary else float(md.control_mean[k])
+        if col in controls:
+            v, src = np.full(n, float(controls[col])), "指定"
+        elif col in raw.columns and col.startswith(EVENT_PREFIX):
+            v, src = raw[col].to_numpy(dtype=float), "日付から自動"
+        else:
+            v, src = np.full(n, float(hist_raw[-1])), "推定データの最終週の値"
+        per_unit = p["control_coef"][:, k] / md.control_std[k]
+        ext.append((col, (per_unit[:, None] * (v - ref)[None, :]).sum(axis=1) * ys, src, v))
+        intercept = intercept + (per_unit * (ref - md.control_mean[k]))[:, None]
+        used.append({"外部要因": col, "値の決め方": src, "期間の平均値": float(v.mean()),
+                     "該当する週数": int((v != 0).sum()) if binary else np.nan, "基準": ref})
+
+    add("ベースライン", "切片", intercept.sum(axis=1) * ys, "外部要因が基準の値のときの水準")
+    add("ベースライン", "トレンド", tr.sum(axis=1) * ys, "延長" if trend != "flat" else "最終週の水準で横ばい")
+    add("ベースライン", "季節性", season.sum(axis=1) * ys)
+    for col, draws, src, v in ext:
+        is_event = col.startswith(EVENT_PREFIX)
+        name = col[len(EVENT_PREFIX):] if is_event else col
+        label = BUILTIN_EVENTS.get(name, {}).get("label", name) if is_event else col
+        add("休日イベント" if is_event else "外部要因", label, draws, src)
+    from scipy.stats import norm
+    sd = float(np.median(p["sigma"]) * ys * np.sqrt(n))
+    z = float(norm.ppf(interval_bounds()[1]))
+    rows.append({"大分類": "誤差", "要因": "誤差", "貢献": 0.0, "下限": -z * sd, "上限": z * sd,
+                 "備考": "予測では平均 0（幅のみ）"})
+    return pd.DataFrame(rows), {"controls": pd.DataFrame(used), "sigma_total": sd}
+
+
+def period_factor_table(base: pd.DataFrame, patterns: list[dict], total_target: float | None = None) -> pd.DataFrame:
+    """パターン（A / B）ごとに、広告（媒体ごと）+ 広告以外の要因 の期間合計と割合の表。
+    割合 = その要因 ÷ モデルの予測の合計（広告 + 外部要因 + ベースライン。誤差は 0）。"""
+    out = []
+    for pat in patterns:
+        t = pat["table"]
+        ads = [{"大分類": "広告", "要因": str(r["媒体"]), "貢献": float(r["増分来場（期間内）"]),
+                "下限": np.nan, "上限": np.nan, "備考": f"期間の出稿額 {float(r['期間の出稿額']):,.0f}"}
+               for _, r in t.iterrows()]
+        df = pd.concat([pd.DataFrame(ads), base], ignore_index=True)
+        tot = float(df["貢献"].sum())
+        df["割合"] = df["貢献"] / tot if tot else np.nan
+        sub = df.groupby("大分類", sort=False)["貢献"].sum()
+        df.insert(0, "パターン", f"{pat['key']}. {pat['label']}")
+        df["大分類の合計"] = df["大分類"].map(sub)
+        df["大分類の割合"] = df["大分類の合計"] / tot if tot else np.nan
+        tail = {"パターン": df["パターン"].iloc[0], "大分類": "合計", "要因": "モデルの予測（全要因の合計）", "貢献": tot,
+                "割合": 1.0, "備考": ""}
+        rows = [df, pd.DataFrame([tail])]
+        if total_target is not None and np.isfinite(total_target):
+            rows.append(pd.DataFrame([{"パターン": tail["パターン"], "大分類": "参考", "要因": "全体目標 − モデルの予測",
+                                       "貢献": float(total_target) - tot, "割合": np.nan,
+                                       "備考": f"全体目標 {float(total_target):,.0f}"}]))
+        out.append(pd.concat(rows, ignore_index=True))
+    return pd.concat(out, ignore_index=True)

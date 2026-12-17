@@ -95,6 +95,10 @@ def main(argv=None) -> int:
     p_mx.add_argument("--tv-split", default="",
                       help="広告で取る来場を TV とデジタルで分担する比率を変えて、それぞれに必要な予算を出す（--patterns のとき。"
                            "例: 2:8~8:2 = 2:8, 3:7, …, 8:2）")
+    p_mx.add_argument("--controls", default="",
+                      help="目標期間の外部要因（コントロール変数）の値（例: 新車期間=1）。イベントは日付から自動、未指定は推定データの最終週の値")
+    p_mx.add_argument("--trend", choices=["extend", "flat"], default="extend",
+                      help="目標期間のトレンド: extend = 推定期間の傾きのまま延長 / flat = 最終週の水準で横ばい")
     p_mx.add_argument("--model-label", default="", help="推定に使った車種名（留意事項に表示。例: CX-5）")
     p_mx.add_argument("--posterior", help="posterior.nc のパス（省略時は output.dir/posterior.nc）")
     p_mx.add_argument("--set", action="append", metavar="KEY=VALUE", help="config の任意の値を上書き")
@@ -473,6 +477,20 @@ def _parse_floor(text: str) -> dict:
     return out
 
 
+def _parse_controls(text: str) -> dict[str, float]:
+    """`新車期間=1, price=3.5` → {"新車期間": 1.0, "price": 3.5}。"""
+    out = {}
+    for tok in [x.strip() for x in str(text or "").replace("、", ",").replace(";", ",").split(",") if x.strip()]:
+        if "=" not in tok:
+            raise ValueError(f"外部要因の値は「名前=値」で指定してください（例: 新車期間=1。入力: {tok}）")
+        k, v = (x.strip() for x in tok.split("=", 1))
+        try:
+            out[k] = float(v)
+        except ValueError as e:
+            raise ValueError(f"外部要因の値が数値ではありません: {tok}") from e
+    return out
+
+
 def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
     from types import SimpleNamespace
 
@@ -480,7 +498,7 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
     import pandas as pd
 
     from .analysis import efficiency_zones
-    from .mixplan import parse_tv_split, plan_split, plan_two_patterns
+    from .mixplan import parse_tv_split, period_base_parts, period_factor_table, plan_split, plan_two_patterns
     from .mixplan_report import build_split_report, build_two_report
     from .plan_effects import load_plan_file
 
@@ -543,6 +561,10 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
                 continue
             res = plan_two_patterns(md, mmm, posterior, zones, tv_mode=args.tv_mode, tv_series=series, **kw)
             res["ad_share_source"] = share_src
+            wk = pd.date_range(res["period_start"], res["period_end"], freq="7D")
+            base, info = period_base_parts(cfg, md, posterior, wk, controls=_parse_controls(args.controls), trend=args.trend)
+            res["factors"] = period_factor_table(base, res["patterns"], res["total_target"])
+            res["factor_controls"], res["trend_mode"] = info["controls"], args.trend
             results.append(res)
             for w_ in res.get("warnings", []):
                 print(f"⚠ [{name}] {w_}")
@@ -577,9 +599,15 @@ def _mixplan_patterns(cfg, args, md, mmm, posterior, tg, chans) -> int:
                          "目標を達成する確率": p["prob_target_met"], "100万円あたりの来場": p["visits_per_million"],
                          "1来場あたりの費用": p["cost_per_visit"]})
     pd.concat(rows, ignore_index=True).to_csv(out / "budget_patterns_allocation.csv", index=False, encoding="utf-8-sig")
+    fac = [r["factors"].assign(車種=r["name"]) for r in results if r.get("factors") is not None]
+    if fac:
+        f = pd.concat(fac, ignore_index=True)
+        f.insert(0, "車種", f.pop("車種"))
+        f.to_csv(out / "budget_patterns_factors.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(summ).to_csv(out / "budget_patterns_summary.csv", index=False, encoding="utf-8-sig")
     build_two_report(out / "budget_patterns.html", cfg=cfg, results=results, model_label=args.model_label)
-    print(f"出力: {out / 'budget_patterns_summary.csv'}、{out / 'budget_patterns_allocation.csv'}\n"
+    print(f"出力: {out / 'budget_patterns_summary.csv'}、{out / 'budget_patterns_allocation.csv'}、"
+          f"{out / 'budget_patterns_factors.csv'}（目標期間の要因別の貢献）\n"
           f"レポート: {out / 'budget_patterns.html'}")
     return 0
 

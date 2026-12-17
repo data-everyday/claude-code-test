@@ -124,6 +124,51 @@ def fig_two(results: list[dict]) -> str:
     return _img(fig)
 
 
+def factors_html(r: dict, U: str) -> str:
+    """目標期間の要因別の貢献（A / B を横に並べる）。"""
+    f = r.get("factors")
+    if f is None or not len(f):
+        return ""
+    pats = list(dict.fromkeys(f["パターン"]))
+    key = ["大分類", "要因"]
+    order = f[f["パターン"] == pats[0]][key].apply(tuple, axis=1).tolist()
+    for pt in pats[1:]:
+        order += [k for k in f[f["パターン"] == pt][key].apply(tuple, axis=1) if k not in order]
+    rows = []
+    for g, name in order:
+        row = {"大分類": g, "要因": name}
+        for pt in pats:
+            x = f[(f["パターン"] == pt) & (f["大分類"] == g) & (f["要因"] == name)]
+            lab = pt.split(".")[0]
+            row[f"{lab}：貢献" + (f"（{U}）" if U else "")] = f"{x['貢献'].iloc[0]:,.0f}" if len(x) else ""
+            row[f"{lab}：割合"] = (f"{x['割合'].iloc[0]:.1%}" if len(x) and pd.notna(x["割合"].iloc[0]) else "")
+        x0 = f[(f["大分類"] == g) & (f["要因"] == name)].iloc[0]
+        row["80%区間"] = (f"{x0['下限']:,.0f} 〜 {x0['上限']:,.0f}" if pd.notna(x0.get("下限")) else "")
+        row["備考"] = x0.get("備考", "") if pd.notna(x0.get("備考", "")) else ""
+        rows.append(row)
+    t = pd.DataFrame(rows)
+    big = []
+    for pt in pats:
+        x = f[(f["パターン"] == pt) & ~f["大分類"].isin(["合計", "参考"])]
+        tot = x["貢献"].sum()
+        g = x.groupby("大分類", sort=False)["貢献"].sum()
+        big.append(f"<b>{html.escape(pt)}</b>：" + "、".join(f"{html.escape(k)} {v / tot:.1%}" for k, v in g.items()))
+    ctl = r.get("factor_controls")
+    ctl_html = ""
+    if ctl is not None and len(ctl):
+        c = ctl.copy()
+        c["期間の平均値"] = c["期間の平均値"].map(lambda v: f"{v:,.3g}")
+        c["該当する週数"] = c["該当する週数"].map(lambda v: "" if pd.isna(v) else f"{v:.0f}")
+        ctl_html = f'<p class="muted">外部要因の目標期間の値：</p><div class="scroll">{_table(c)}</div>'
+    trend = "推定期間の傾きのまま延長" if r.get("trend_mode", "extend") != "flat" else "推定データの最終週の水準で横ばい"
+    return (f'<h4>目標期間の要因別の貢献（{r["period_start"]:%Y-%m-%d}〜{r["period_end"]:%Y-%m-%d}・{r["weeks"]}週の合計）</h4>'
+            f'<p class="muted">{"<br>".join(big)}</p><div class="scroll">{_table(t)}</div>{ctl_html}'
+            f'<p class="muted">割合 = その要因 ÷ モデルの予測（全要因の合計）。広告は上の表の「増分来場（期間内）」。'
+            f'切片・トレンド・季節性・外部要因は推定結果（事後平均）を目標期間の日付に当てはめた値で、トレンドは{trend}。'
+            f'外部要因は本体レポートと同じ基準（0/1 の変数は 0、連続の変数は推定期間の平均）との差で、基準との差の分は切片に入っています。'
+            f'誤差は予測では平均 0（幅のみ）。「全体目標 − モデルの予測」は、全体目標（広告で取る目標 ÷ 広告比率）とモデルの積み上げの差の参考値です。</p>')
+
+
 def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -> None:
     from .shift_report import caveat_html
 
@@ -182,6 +227,7 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
             blocks.append(f'<h4>{pt["key"]}. {html.escape(pt["label"])}：予算 {jp_num(pt["budget"])}円 → '
                           f'広告による来場 {pt["ad_visits"]:,.0f}{U}（{tot}'
                           f'目標達成の確率 {pt["prob_target_met"]:.0%}）</h4><div class="scroll">{_table(t)}</div>')
+        blocks.append(factors_html(r, U))
     r0 = results[0] if results else {}
     tv_txt = ""
     if r0.get("tv_mode") == "plan":
