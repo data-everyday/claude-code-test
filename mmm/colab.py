@@ -256,7 +256,7 @@ def build_forecast_plan(*, weeks: int, grp_channel: str = "", grp_column: str = 
 
 
 # Colab ノートブックの版（ノートブック側の版がこれより古いと ① で注意を出す）
-NOTEBOOK_VERSIONS = {"cx5": "2026-12-17c"}
+NOTEBOOK_VERSIONS = {"cx5": "2026-12-21a"}
 
 
 def check_notebook_version(kind: str, version: str) -> str | None:
@@ -463,6 +463,39 @@ def period_by_months(start: str, months: int, end: str = "") -> tuple[str, str, 
     if n < 1:
         raise ValueError(f"期間が空です: {a.date()} ~ {b.date()}")
     return str(a.date()), str(b.date()), n
+
+
+def build_budget_targets(*, budgets: str, start: str, end: str, min_spend: str = "", kpi: str = "",
+                         tv_months: str = "", tv_grp: str = "", months: str = "") -> pd.DataFrame:
+    """予算を決めて来場を最大化する試算の目標の表（mixplan --targets 用）。
+
+    budgets:   `CX-5=20億, CX-60=10億`（車種ごとの目標期間の総予算）
+    min_spend: `CX-5: tv=12億 / CX-60: tv=5億, youtube=1億`（車種ごとの媒体の期間の最低出稿額。車種の区切りは / ）
+    kpi:       任意。`CX-5=13000` を入れた車種は、目標達成の最小予算（B）と目標を達成する確率も出す
+    tv_months: 任意。`CX-5: 4~5, 9~10, 1~2 / CX-60: 7~8`、tv_grp: 任意。`CX-5=5400`
+    months:    任意。車種ごとの全媒体（デジタル）の出稿月 `CX-60: 6~12`（空欄の車種 = 共通の出稿月）"""
+    bud = parse_name_values(budgets)
+    if not bud:
+        raise ValueError("車種ごとの予算を入れてください（例: CX-5=20億, CX-60=10億）")
+    ms, kp = parse_name_text(min_spend), parse_name_values(kpi)
+    tvm, tvg, mon = parse_name_text(tv_months), parse_name_values(tv_grp), parse_name_text(months)
+    bad = [k for k in list(ms) + list(kp) + list(tvm) + list(tvg) + list(mon) if k not in bud]
+    if bad:
+        raise ValueError(f"最低出稿額・KPI・TV の出稿月・総 GRP の車種名が、予算の車種にありません: {bad}（車種: {list(bud)}）")
+    for k, v in ms.items():
+        parse_amount_kv(v)  # 書き方の確認（例 tv=12億, youtube=1億）
+    rows = []
+    for k, b in bud.items():
+        row = {"車種": k, "開始": str(start).strip(), "終了": str(end).strip(), "予算": b}
+        if k in kp:
+            row["広告で取る目標"] = kp[k]
+        row["最低出稿額"] = ms.get(k, "")
+        row["TV出稿月"] = tvm.get(k, "")
+        row["TV総GRP"] = tvg.get(k)
+        if mon:
+            row["出稿月"] = mon.get(k) or None
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def build_period_target(*, car: str, total_target, ad_share="", start: str, months: int = 3, end: str = "",

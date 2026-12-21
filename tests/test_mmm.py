@@ -1752,3 +1752,62 @@ def test_decomposition_detail(tmp_path):
     np.testing.assert_allclose(d[parts].sum(axis=1), d["実績"], rtol=1e-9, atol=1e-6)
     np.testing.assert_allclose(d[parts].drop(columns="誤差（実績−予測）").sum(axis=1), d["モデルの予測"], rtol=1e-9, atol=1e-6)
     assert d["切片"].std() < 1e-6 * max(1.0, abs(d["切片"].mean()))  # 切片は一定
+
+
+def test_max_visits_with_budget():
+    """予算の中で来場を最大化: 凹関数なら総当たりの最良と一致、下限の合計が予算を超える・上限でも余るときの状態。"""
+    from mmm.mixplan import _max_visits
+
+    a, b = np.array([30.0, 50.0, 10.0]), np.array([2.0, 5.0, 1.0])
+
+    def ev(x):
+        return float((a * np.log1p(x / b)).sum())
+    lb, ub, wt = np.array([1.0, 0.0, 0.0]), np.array([10.0, 10.0, 10.0]), np.array([2.0, 2.0, 2.0])
+    x, st = _max_visits(ev, lb, ub, 30.0, weight=wt)
+    assert st == "ok" and (x * wt).sum() == pytest.approx(30.0) and np.all(x >= lb - 1e-9) and np.all(x <= ub + 1e-9)
+    g = np.linspace(0, 10, 201)
+    best = max(ev(np.array([p, q, 15.0 - p - q])) for p in g for q in g
+               if p >= 1 and 0 <= 15.0 - p - q <= 10)
+    assert ev(x) >= best - 1e-3
+    x, st = _max_visits(ev, lb, ub, 1.0, weight=wt)
+    assert st == "below_floor" and np.allclose(x, lb)
+    x, st = _max_visits(ev, lb, ub, 100.0, weight=wt)
+    assert st == "above_cap" and np.allclose(x, ub)
+
+
+def test_budget_pattern_cli(tmp_path):
+    """目標の表に「予算」「最低出稿額」を入れると C（予算の中で来場を最大化）が出る。目標なしの車種は A と C だけ。"""
+    from mmm.__main__ import main
+    from mmm.colab import build_budget_targets
+
+    path = _write_cfg(tmp_path, "optimization: {enabled: false}\n")
+    cfg = load_config(path)
+    from mmm.pipeline import run
+    run(cfg)
+    tg = build_budget_targets(budgets="X=6万, Y=3万", start="2030-01-07", end="2030-06-24",
+                              min_spend="X: tv=2万", kpi="X=800", tv_months="Y: 1~3")
+    assert list(tg["車種"]) == ["X", "Y"] and tg["予算"].tolist() == [6e4, 3e4]
+    t2 = build_budget_targets(budgets="X=6万, Y=3万", start="2030-01-07", end="2030-06-24", months="Y: 2~3")
+    assert pd.isna(t2["出稿月"].iloc[0]) and t2["出稿月"].iloc[1] == "2~3"
+    with pytest.raises(ValueError):
+        build_budget_targets(budgets="X=6万", start="2030-01-07", end="2030-06-24", min_spend="W: tv=1万")
+    tg.to_csv(tmp_path / "tg.csv", index=False)
+    assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg.csv"), "--patterns",
+                 "--channels", "search,social", "--no-mroi-floor", "--trend", "flat"]) == 0
+    s = pd.read_csv(cfg.output_dir / "budget_patterns_summary.csv")
+    al = pd.read_csv(cfg.output_dir / "budget_patterns_allocation.csv")
+    assert set(s[s["車種"] == "X"]["パターン"].str[0]) == {"A", "B", "C"}
+    assert set(s[s["車種"] == "Y"]["パターン"].str[0]) == {"A", "C"}
+    for car, bud in (("X", 6e4), ("Y", 3e4)):
+        c = al[(al["車種"] == car) & al["パターン"].str.startswith("C")]
+        assert c["期間の出稿額"].sum() == pytest.approx(bud, rel=1e-6)
+    cx = al[(al["車種"] == "X") & al["パターン"].str.startswith("C")].set_index("媒体")
+    assert cx.loc["tv", "期間の出稿額"] >= 2e4 * (1 - 1e-9)
+    cy = al[(al["車種"] == "Y") & al["パターン"].str.startswith("C")].set_index("媒体")
+    assert cy.loc["tv", "出稿週数"] < cy.loc["search", "出稿週数"]
+    html_ = (cfg.output_dir / "budget_patterns.html").read_text(encoding="utf-8")
+    assert "予算の中で来場を最大化" in html_ and "広告で取る目標なし" in html_
+    # 予算も目標もない車種はエラー
+    pd.DataFrame({"車種": ["Z"], "開始": ["2030-01-07"], "終了": ["2030-03-25"]}).to_csv(tmp_path / "tg2.csv", index=False)
+    assert main(["mixplan", "--config", str(path), "--targets", str(tmp_path / "tg2.csv"), "--patterns",
+                 "--channels", "search,social"]) == 1

@@ -194,13 +194,19 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
     blocks = []
     for r in results:
         src = f'（{html.escape(r["ad_share_source"])}）' if r.get("ad_share_source") else ""
-        if r.get("ad_share_source") == "手入力":
+        if not np.isfinite(r["ad_target"]):
+            how = None
+        elif r.get("ad_share_source") == "手入力":
             how = "手入力" + (f'。全体目標 {r["total_target"]:,.0f} の {r["ad_share"]:.1%}'
                              if np.isfinite(r["total_target"]) else "")
         else:
             how = f'全体目標 {r["total_target"]:,.0f} × 広告貢献の割合 {r["ad_share"]:.1%}{src}'
-        blocks.append(f'<h3>{html.escape(r["name"])}</h3><p class="muted">広告で取る目標 {r["ad_target"]:,.0f}{U}'
-                      f'（{how}）／出稿月 {html.escape(r.get("flight", "全期間"))}</p>')
+        bi = r.get("budget") or {}
+        head = (f'広告で取る目標 {r["ad_target"]:,.0f}{U}（{how}）' if how is not None else "広告で取る目標なし")
+        if bi:
+            head += f'／予算 {jp_num(bi["予算"])}円'
+        blocks.append(f'<h3>{html.escape(r["name"])}</h3><p class="muted">{head}'
+                      f'／出稿月 {html.escape(r.get("flight", "全期間"))}</p>')
         if not r["feasible"]:
             blocks.append(f'<div class="warn">⚠ 全媒体を上限（過去の最大の週次出稿 × {r["cap"]:g} 倍）まで出稿しても届きません'
                           f'（上限で取れる見込み {r["max_achievable"]:,.0f}{U}）。B は上限まで出した場合です。</div>')
@@ -209,8 +215,8 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
             blocks.append(f'<p class="muted">TV のキャンペーン（最低 {r["tv_campaign_min"]:,.0f} GRP/キャンペーン）：{camp}</p>')
         for w_ in r.get("warnings", []):
             blocks.append(f'<div class="warn">⚠ {html.escape(w_)}</div>')
-        pb = r["patterns"][-1]
-        if r["feasible"] and pb["ad_visits"] > r["ad_target"] * 1.01:
+        pb = next((p_ for p_ in r["patterns"] if p_["key"] == "B"), None)
+        if pb is not None and r["feasible"] and pb["ad_visits"] > r["ad_target"] * 1.01:
             blocks.append(f'<div class="warn">B は、毎週の最低出稿（下限）だけで広告で取る目標を上回るため、'
                           f'最低出稿の予算になっています（見込み {pb["ad_visits"]:,.0f}{U} ＞ 目標 {r["ad_target"]:,.0f}{U}）。</div>')
         for pt in r["patterns"]:
@@ -224,9 +230,10 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
                     t[c] = [f_.format(v) if isinstance(v, (int, float)) and pd.notna(v) else ("" if pd.isna(v) else v)
                             for v in t[c]]
             tot = f'全体 {pt["total_visits"]:,.0f}{U}、' if np.isfinite(pt["total_visits"]) else ""
+            prob = (f'目標達成の確率 {pt["prob_target_met"]:.0%}' if np.isfinite(pt["prob_target_met"]) else "")
+            par = f'（{tot}{prob}）'.replace("、）", "）") if (tot or prob) else ""
             blocks.append(f'<h4>{pt["key"]}. {html.escape(pt["label"])}：予算 {jp_num(pt["budget"])}円 → '
-                          f'広告による来場 {pt["ad_visits"]:,.0f}{U}（{tot}'
-                          f'目標達成の確率 {pt["prob_target_met"]:.0%}）</h4><div class="scroll">{_table(t)}</div>')
+                          f'広告による来場 {pt["ad_visits"]:,.0f}{U}{par}</h4><div class="scroll">{_table(t)}</div>')
         blocks.append(factors_html(r, U))
     r0 = results[0] if results else {}
     tv_txt = ""
@@ -248,7 +255,7 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
     page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FY Budget Two Patterns</title><style>{CSS}</style></head><body><main>
-<h1>目標来場に対する予算の試算（ROI 最大／目標達成の 2 パターン）</h1>
+<h1>目標来場に対する予算の試算（ROI 最大／目標達成{"／予算の中で来場最大" if any(x.get("budget") for x in results) else ""}）</h1>
 <p class="muted">生成日時 {datetime.now():%Y-%m-%d %H:%M} ／ KPI {html.escape(cfg.kpi_name)}</p>
 {caveat_html(model_label, r0.get('n_train', 0))}
 <p class="muted"><b>考え方</b>：各媒体、出稿する月（表の「出稿月」。指定がなければ目標期間の全週）の毎週に同じ額で出稿する前提。
@@ -260,6 +267,9 @@ def build_two_report(path, *, cfg, results: list[dict], model_label: str = "") -
 <br><b>B. 目標達成</b>：広告で取る目標（全体目標 × 広告貢献の割合）を、達成確率 {r0.get('probability', 0.5):.0%} の水準で満たす最小の予算と配分。
 目標が A の来場より大きいと、効率の落ちる水準まで出稿を増やすため、<b>ROI（100 万円あたりの来場）は A より下がります</b>。
 目標の達成を保証するものではありません。
+<br><b>C. 予算の中で来場を最大化</b>（目標の表に「予算」を入れた車種だけ）：決めた予算を使い切る前提で、広告による来場の見込み（平均）が
+最大になる配分。毎週の最低出稿・TV の最低ライン・「最低出稿額」（例 TV を期間で 12 億円以上）と週額の上限は A / B と同じ条件です。
+追加の効果（限界 ROI）が高い媒体から順に配るため、上限・下限に当たっていない媒体は限界 ROI がほぼそろいます。
 <br><b>目標を達成する確率</b>：推定の不確かさ（ベイズ推定の事後分布のサンプル）ごとに広告による来場を計算し、
 広告で取る目標以上になったサンプルの割合です。達成確率 50% の B は「推定の中央値で目標にちょうど届く予算」で、
 上振れ・下振れが半々の見込みです。確実性を上げたいときは達成確率を 0.7〜0.8 などにすると、予算が増えます。

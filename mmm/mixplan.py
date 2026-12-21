@@ -191,11 +191,11 @@ def load_targets(path) -> pd.DataFrame:
     df.columns = [str(c).strip() for c in df.columns]
     need = ["車種", "開始", "終了"]
     miss = [c for c in need if c not in df.columns]
-    if not ({"全体目標", "広告で取る目標"} & set(df.columns)):
-        miss.append("全体目標（または 広告で取る目標）")
+    if not ({"全体目標", "広告で取る目標", "予算"} & set(df.columns)):
+        miss.append("全体目標（または 広告で取る目標・予算）")
     if miss:
-        raise ValueError(f"目標の表に列がありません: {miss}（必要な列: 車種, 開始, 終了, 全体目標 または 広告で取る目標。"
-                         "任意: 広告比率, 出稿月, TV列）")
+        raise ValueError(f"目標の表に列がありません: {miss}（必要な列: 車種, 開始, 終了, 全体目標・広告で取る目標・予算 のどれか。"
+                         "任意: 広告比率, 出稿月, TV列, 最低出稿額）")
     df = df.dropna(subset=["車種"]).copy()
     for c in ("全体目標", "広告で取る目標"):
         if c in df.columns:
@@ -381,6 +381,76 @@ def _min_budget(achieved, lb: np.ndarray, ub: np.ndarray, target: float,
     return (best, True) if best is not None else (ub.copy(), False)
 
 
+def _max_visits(expected, lb: np.ndarray, ub: np.ndarray, budget: float,
+                weight: np.ndarray | None = None) -> tuple[np.ndarray, str]:
+    """lb ≤ 週額 ≤ ub、期間の予算（週額 × 出稿週数 weight の合計）= budget で expected(週額)（来場の平均）が最大の解。
+    返り値の状態: "ok" / "below_floor"（下限の合計が予算を超える → 下限）/ "above_cap"（上限でも予算が余る → 上限）。
+    S 字の曲線は出稿 0 付近の傾きが小さく局所解に止まりやすいので、追加の効果が大きい媒体に少しずつ足していく解と、
+    いくつかの初期値からの SLSQP のうち、来場が最大のものを使う。"""
+    wt = np.ones(len(lb)) if weight is None else np.asarray(weight, dtype=float)
+    lo, hi = float((lb * wt).sum()), float((ub * wt).sum())
+    if budget <= lo * (1 + 1e-9):
+        return lb.copy(), ("below_floor" if budget < lo * (1 - 1e-6) else "ok")
+    if budget >= hi * (1 - 1e-9):
+        return ub.copy(), ("above_cap" if budget > hi * (1 + 1e-6) else "ok")
+    span = np.maximum(ub - lb, 0.0)
+    free = (span * wt) > 0
+    extra = budget - lo  # 下限の上に配る額
+    scale = max(abs(expected(ub)), 1e-9)
+
+    def amt(z):
+        return lb + z * span
+
+    def fit(z):  # 予算ちょうどに合わせる（上限を超えない範囲で比例配分）
+        z = np.clip(z, 0, 1)
+        for _ in range(60):
+            gap = budget - float((amt(z) * wt).sum())
+            if abs(gap) <= budget * 1e-9:
+                break
+            room = ((1 - z) if gap > 0 else z) * span * wt
+            if room.sum() <= 0:
+                break
+            z = np.clip(z + np.sign(gap) * np.minimum(abs(gap) * room / room.sum(), room) / np.maximum(span * wt, 1e-12), 0, 1)
+        return z
+
+    starts = []
+    # 1) 追加の効果（来場の増え方）が大きい媒体に、予算を 1/100 ずつ配る
+    z = np.zeros(len(lb))
+    step = extra / 100
+    for _ in range(100):
+        base = expected(amt(z))
+        best_k, best_g = None, -np.inf
+        for k in np.flatnonzero(free):
+            room = (1 - z[k]) * span[k] * wt[k]
+            if room <= 0:
+                continue
+            dz = min(step, room) / (span[k] * wt[k])
+            z2 = z.copy()
+            z2[k] += dz
+            g = (expected(amt(z2)) - base) / (dz * span[k] * wt[k])
+            if g > best_g:
+                best_k, best_g = k, g
+        if best_k is None:
+            break
+        z[best_k] += min(step, (1 - z[best_k]) * span[best_k] * wt[best_k]) / (span[best_k] * wt[best_k])
+    starts.append(fit(z))
+    # 2) 一律の割合、3) 上限の比で配分
+    starts.append(fit(np.where(free, extra / max(float((span * wt).sum()), 1e-12), 0.0)))
+    starts.append(fit(np.full(len(lb), 0.5)))
+    cons = [{"type": "eq", "fun": lambda z: (float((amt(z) * wt).sum()) - budget) / budget}]
+    best, best_v = None, -np.inf
+    for z0 in list(starts):
+        cand = [z0]
+        r = minimize(lambda z: -expected(amt(z)) / scale, z0, method="SLSQP", bounds=[(0, 1)] * len(lb),
+                     constraints=cons, options={"maxiter": 300, "ftol": 1e-10})
+        cand.append(fit(r.x))
+        for zc in cand:
+            v = expected(amt(zc))
+            if v > best_v:
+                best, best_v = amt(zc), v
+    return best, "ok"
+
+
 def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: pd.DataFrame, *,
                       period: tuple[str, str], total_target: float, ad_share: float, channels: list[str],
                       tv_channel: str | None = None, tv_mode: str = "constant", tv_series: pd.DataFrame | None = None,
@@ -388,7 +458,8 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
                       probability: float = 0.5, c_point: str = "third", n_draws: int = 300, name: str = "",
                       floors: dict | None = None, use_mroi_floor: bool = True, flight: str | None = None,
                       flight_ch: dict | None = None, ad_target: float | None = None,
-                      fixed_total: dict | None = None, tv_campaign_min: float = 0.0) -> dict:
+                      fixed_total: dict | None = None, tv_campaign_min: float = 0.0,
+                      budget: float | None = None, min_spend: dict | None = None) -> dict:
     """1 車種分の 2 パターンの試算（全媒体を出稿する週に毎週同じ額。期間より前の出稿は 0）。
 
     flight: 出稿する月（全媒体共通。例 "4~9, 1"。空欄 = 目標期間の全週）。flight_ch={媒体: 月の指定} で媒体ごとに上書き。
@@ -397,6 +468,10 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     tv_campaign_min: TV の 1 キャンペーン（出稿する週が続く区間）あたりの最低 GRP。毎週の下限 = これ ÷ キャンペーンの週数
     （TV は全キャンペーンで毎週同じ GRP なので、最も短いキャンペーンで決まる）。
     fixed_total={媒体: 期間の総量（モデルの入力の単位。TV は GRP）}: その媒体は最適化せず、総量を出稿する週に均等に割る。
+
+    budget: 目標期間の総予算（円）。指定すると C（予算の中で来場を最大化）も出す。広告で取る目標がなくてもよい
+    （そのときは B を出さない）。
+    min_spend={媒体: 期間の最低出稿額（円）}: 出稿週数で割った額を毎週の下限にする（A / B / C すべてに効く）。
 
     A. ROI 最大: 媒体ごとに ROI 最大の水準の週次出稿 → 取れる来場と予算
     B. 目標達成: 広告で取る目標（全体目標 × 広告比率）を、達成確率 probability の水準で満たす最小の予算と配分
@@ -407,7 +482,12 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     週額の上限 = 過去の最大の週次出稿量 × cap（caps で媒体ごとに金額で指定も可）。
     毎週の最低出稿量: use_mroi_floor なら TV 以外の媒体は限界 ROI 最大の点（mroi_floors）。floors={媒体: 量（モデルの入力の単位）}
     で媒体ごとに上書き。最適化で減額しても、全週でこの水準以上は出稿する（TV は tv_min とのどちらか大きい方）。"""
-    if ad_target is None and not (ad_share is not None and 0 < ad_share <= 1):
+    has_target = ad_target is not None or (total_target is not None and pd.notna(total_target))
+    if budget is not None and not (np.isfinite(float(budget)) and float(budget) > 0):
+        raise ValueError(f"予算は正の金額で指定してください（入力: {budget}）")
+    if not has_target and budget is None:
+        raise ValueError("「全体目標」「広告で取る目標」「予算」のどれかを入れてください")
+    if has_target and ad_target is None and not (ad_share is not None and 0 < ad_share <= 1):
         raise ValueError(f"広告比率は 0〜1 で指定してください（入力: {ad_share}）")
     tv_mode = {"固定": "plan", "プラン": "plan", "一定": "constant"}.get(tv_mode, tv_mode)
     opt_ch = list(channels)
@@ -425,7 +505,10 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
     n = len(weeks)
     p = _draw_params(mmm, posterior, n_draws)
     D = len(p["beta"])
-    if ad_target is None:
+    if not has_target:
+        ad_target, total_target = np.nan, np.nan
+        ad_share = float(ad_share) if ad_share is not None and pd.notna(ad_share) else np.nan
+    elif ad_target is None:
         ad_target = float(total_target) * float(ad_share)
     else:
         ad_target = float(ad_target)
@@ -476,6 +559,7 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
             fl[c] = (float(v), "指定")
     if tv_channel in fl and float(tv_min) > fl[tv_channel][0]:
         fl[tv_channel] = (float(tv_min), "TV最低GRP")
+    warns = []
     campaigns = []
     if tv_channel in fl and tv_campaign_min and float(tv_campaign_min) > 0:
         runs = campaign_runs(masks[opt_ch.index(tv_channel)])
@@ -485,11 +569,23 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
             if v > fl[tv_channel][0]:
                 fl[tv_channel] = (v, f"キャンペーンあたり {float(tv_campaign_min):,.0f}GRP ÷ 最短 {min(b - a for a, b in runs)} 週")
     lb = np.array([fl[c][0] for c in opt_ch]) * cpu_v
+    for c, v in (min_spend or {}).items():
+        if c not in opt_ch:
+            raise ValueError(f"最低出稿額の媒体名が配分の対象にありません: {c}。対象: {opt_ch}")
+        k = opt_ch.index(c)
+        if n_on[k] == 0:
+            raise ValueError(f"{c}: 最低出稿額 {float(v):,.0f} を指定していますが、出稿する週がありません（出稿月を確認してください）")
+        wk = float(v) / n_on[k]
+        if wk > lb[k]:
+            lb[k] = wk
+            fl[c] = (wk / cpu_v[k], f"期間の最低出稿額 {float(v):,.0f} ÷ {int(n_on[k])} 週")
+        if wk > ub[k]:
+            warns.append(f"{c}: 最低出稿額から決まる週額 {wk:,.0f} が週額の上限 {ub[k]:,.0f}（過去の最大の週額 × {cap:g}）を"
+                         "超えています。上限を最低出稿額に合わせました（実績の範囲外の外挿になります）")
     ub = np.maximum(ub, lb)
     roi_amt = np.array([lv[c][0] for c in opt_ch]) * cpu_v
     off = n_on == 0  # 1 週も出稿しない媒体は 0 で固定
     lb[off] = ub[off] = 0.0
-    warns = []
     fixed_ch = set()
     for c, tot in (fixed_total or {}).items():
         if c not in opt_ch:
@@ -549,24 +645,41 @@ def plan_two_patterns(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: p
         budget = float(t["期間の出稿額"].sum())
         med = float(np.median(draws))
         return {"key": key, "label": label, "table": t, "budget": budget, "ad_visits": med,
-                "total_visits": med / float(ad_share) if np.isfinite(ad_share) and ad_share > 0 else np.nan, "prob_target_met": float((draws >= ad_target).mean()),
+                "total_visits": med / float(ad_share) if np.isfinite(ad_share) and ad_share > 0 else np.nan, "prob_target_met": float((draws >= ad_target).mean()) if np.isfinite(ad_target) else np.nan,
                 "visits_per_million": med / budget * 1e6 if budget > 0 else np.nan,
                 "cost_per_visit": budget / med if med > 0 else np.nan, "feasible": bool(feasible)}
 
-    pa = pattern("A", "ROI最大（媒体ごと）", roi_amt)
-    if len(idx):
-        b_amt, ok = _min_budget(achieved, lb, ub, ad_target, weight=n_on)
-    else:
-        b_amt, ok = np.zeros(0), achieved(np.zeros(0)) >= ad_target
-    if not ok:
-        log.warning("%s: 上限まで出稿しても目標に届きません", name)
-    pb = pattern("B", "目標達成（最小の予算）", b_amt, ok)
-    return {"name": name, "period_start": a, "period_end": b, "weeks": n, "total_target": float(total_target),
+    pats = [pattern("A", "ROI最大（媒体ごと）", roi_amt)]
+    ok = True
+    if np.isfinite(ad_target):
+        if len(idx):
+            b_amt, ok = _min_budget(achieved, lb, ub, ad_target, weight=n_on)
+        else:
+            b_amt, ok = np.zeros(0), achieved(np.zeros(0)) >= ad_target
+        if not ok:
+            log.warning("%s: 上限まで出稿しても目標に届きません", name)
+        pats.append(pattern("B", "目標達成（最小の予算）", b_amt, ok))
+    budget_info = None
+    if budget is not None:
+        fixed_cost = float(fixed_row["期間の出稿額"]) if fixed_row else 0.0
+        var_budget = float(budget) - fixed_cost
+        c_amt, status = _max_visits(lambda a_: total(a_).mean(), lb, ub, var_budget, weight=n_on)
+        spent = float((c_amt * n_on).sum()) + fixed_cost
+        if status == "below_floor":
+            warns.append(f"C: 毎週の最低出稿（下限）の合計 {spent:,.0f} が予算 {float(budget):,.0f} を超えています。"
+                         "C は全媒体を下限で出稿した場合です（予算を上げるか、最低出稿額・TV の最低ラインを下げてください）")
+        elif status == "above_cap":
+            warns.append(f"C: 全媒体を上限（週額の上限）まで出稿しても {spent:,.0f} で、予算 {float(budget):,.0f} を使い切れません。"
+                         "C は上限まで出した場合です")
+        pats.append(pattern("C", "予算の中で来場を最大化", c_amt, status == "ok"))
+        budget_info = {"予算": float(budget), "使った額": spent, "状態": status}
+    return {"name": name, "period_start": a, "period_end": b, "weeks": n,
+            "total_target": float(total_target) if total_target is not None else np.nan,
             "ad_share": float(ad_share), "ad_target": ad_target, "flight": month_label(base_on, weeks), "probability": float(probability),
             "tv_mode": tv_mode if tv_channel else "", "tv_min": float(tv_min), "cap": cap, "c_point": c_point,
             "use_mroi_floor": bool(use_mroi_floor), "tv_campaign_min": float(tv_campaign_min or 0), "tv_campaigns": campaigns,
             "floors": {c: {"量": fl[c][0], "金額": float(lb[k]), "根拠": fl[c][1]} for k, c in enumerate(opt_ch)},
-            "patterns": [pa, pb], "feasible": bool(ok), "warnings": warns,
+            "patterns": pats, "feasible": bool(ok), "warnings": warns, "budget": budget_info,
             "max_achievable": achieved(ub) if len(idx) else achieved(np.zeros(0)), "n_train": int(len(md.y))}
 
 
@@ -604,7 +717,7 @@ def plan_split(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: pd.DataF
                tv_channel: str, channels: list[str], period: tuple[str, str], total_target: float | None,
                ad_share: float | None, ad_target: float | None = None, flight_ch: dict | None = None,
                fixed_total: dict | None = None, tv_min: float = 0.0, tv_campaign_min: float = 0.0,
-               name: str = "", **kw) -> dict:
+               name: str = "", min_spend: dict | None = None, **kw) -> dict:
     """広告で取る来場を TV とデジタルで決まった割合ずつ取るときの、それぞれの最小の予算（TV:デジタル の比率ごと）。
 
     TV で取る来場 = 目標 × TV の割合 を、TV だけで取る最小の予算（キャンペーンの最低 GRP など TV の条件はそのまま）、
@@ -623,15 +736,17 @@ def plan_split(md: ModelData, mmm: BayesianMMM, posterior: dict, zones: pd.DataF
     tv_fch = {tv_channel: fch.pop(tv_channel)} if tv_channel in fch else {}
     digital = [c for c in channels if c != tv_channel]
     common = dict(period=period, total_target=total_target, ad_share=ad_share, **kw)
+    ms_tv = {c: v for c, v in (min_spend or {}).items() if c == tv_channel}
+    ms_dg = {c: v for c, v in (min_spend or {}).items() if c != tv_channel}
     rows, allocs = [], []
     lim_tv = lim_dg = None
     for r in tv_shares:
         t_tv, t_dg = ad_target * r, ad_target * (1 - r)
         tv = plan_two_patterns(md, mmm, posterior, zones, channels=[], tv_channel=tv_channel, tv_mode="constant",
                                flight_ch=tv_fch, ad_target=t_tv, tv_min=tv_min, tv_campaign_min=tv_campaign_min,
-                               name=name, **common) if t_tv > 0 else None
+                               min_spend=ms_tv or None, name=name, **common) if t_tv > 0 else None
         dg = plan_two_patterns(md, mmm, posterior, zones, channels=digital, tv_channel=None, flight_ch=fch,
-                               ad_target=t_dg, name=name, **common) if t_dg > 0 and digital else None
+                               ad_target=t_dg, min_spend=ms_dg or None, name=name, **common) if t_dg > 0 and digital else None
         bt = tv["patterns"][1] if tv else None
         bd = dg["patterns"][1] if dg else None
         if tv is not None:
